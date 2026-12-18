@@ -14,18 +14,20 @@ import shutil
 import signal
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Tuple, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from aiohttp import web
 from baleclient import Client
 from baleclient.enums import AuthErrors, ChatType, GroupType, SendCodeType
 from baleclient.exceptions import BaleClientError, BaleError
+from baleclient.methods import StartPhoneAuth, ValidateCode, ValidatePassword
 from baleclient.types import FileInput, FullGroup, Message
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -59,6 +61,18 @@ _SIGNATURE_LINE_RE = re.compile(
 
 def translate_digits(value: str) -> str:
     return value.translate(_PERSIAN_DIGITS)
+
+
+def clean_otp_code(raw_code: str) -> str:
+    """Normalize OTP input: convert Persian/Arabic numerals, strip RTL marks/spaces/dashes, and extract digits if wrapped in SMS text."""
+    translated = translate_digits(raw_code or "")
+    stripped = re.sub(r"[\s\-_\u200b-\u200f\u202a-\u202e\ufeff]+", "", translated)
+    if stripped.isdigit():
+        return stripped
+    match = re.search(r"\d{4,8}", translated)
+    if match:
+        return match.group(0)
+    return stripped
 
 
 def normalize_phone_number(raw_phone: str) -> int:
@@ -752,6 +766,7 @@ class SupabaseStore:
     @staticmethod
     def encode_param(val: str) -> str:
         return quote(val, safe="")
+
 
 
 # ==============================================================================
@@ -1450,9 +1465,27 @@ class BaleUserbotManager:
             client = Client(session_file=session_path, show_update_errors=False)
             self._client = client
 
-            resp = await client.start_phone_auth(phone_number=phone_int)
-            if isinstance(resp, AuthErrors):
-                return False, f"خطای احراز هویت بله هنگام ارسال کد: {resp.name}"
+            device_hash = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"bale-userbot-{phone_int}"))
+            call = StartPhoneAuth(
+                phone_number=phone_int,
+                app_id=4,
+                app_key="C28D46DC4C3A7A26564BFCC48B929086A95C93C98E789A19847BEE8627DE4E7D",
+                device_hash=device_hash,
+                device_title="Chrome_138.0.0.0, Windows",
+                send_code_type=SendCodeType.DEFAULT,
+            )
+            resp = await client.session.post(call)
+            if isinstance(resp, str):
+                raw_msg = unquote(resp).strip()
+                msg_lower = raw_msg.lower()
+                await self.store.add_log("WARNING", "userbot_auth", "خطای ارسال کد OTP بله", raw_msg or "EMPTY")
+                if "block" in msg_lower or "ban" in msg_lower:
+                    return False, f"🚫 شماره شما در بله مسدود یا موقتاً بلاک شده است ({raw_msg})."
+                if "limit" in msg_lower or "flood" in msg_lower or "too many" in msg_lower:
+                    return False, f"⏳ محدودیت ارسال کد بله فعال شده است ({raw_msg}). لطفاً چند دقیقه صبر کنید."
+                if "invalid" in msg_lower:
+                    return False, f"❌ فرمت شماره موبایل توسط بله نامعتبر تشخیص داده شد ({raw_msg})."
+                return False, f"❌ خطای بله هنگام ارسال کد تایید: {raw_msg or 'پاسخ نامشخص'}"
 
             self._pending_auth = PendingAuthState(
                 phone_int=phone_int,
@@ -1467,23 +1500,60 @@ class BaleUserbotManager:
             if not self._client or not self._pending_auth:
                 return "failed", "درخواست ورود فعالی وجود ندارد. لطفاً دوباره ورود را آغاز کنید."
 
-            code = translate_digits(raw_code).strip()
+            code = clean_otp_code(raw_code)
+            if not code:
+                return "retry", "❌ کد واردشده معتبر نیست. لطفاً فقط عدد کد تایید را ارسال کنید:"
+
+            call = ValidateCode(code=code, transaction_hash=self._pending_auth.transaction_hash)
             try:
-                res = await self._client.validate_code(code=code, transaction_hash=self._pending_auth.transaction_hash)
+                content = await self._client.session.post(call)
             except BaleClientError as exc:
                 return "failed", f"خطای ارتباط با بله هنگام بررسی کد: {exc}"
+            except Exception as exc:
+                return "failed", f"خطای شبکه هنگام ارتباط با بله: {exc}"
 
-            if isinstance(res, AuthErrors):
-                if res == AuthErrors.WRONG_CODE:
-                    return "retry", "کد واردشده اشتباه است. لطفاً کد صحیح را دوباره ارسال کنید:"
-                if res == AuthErrors.PASSWORD_NEEDED:
+            if isinstance(content, str):
+                raw_msg = unquote(content).strip()
+                msg_lower = raw_msg.lower()
+                logger.warning("Bale ValidateCode server message: %r (raw=%r)", raw_msg, content)
+                await self.store.add_log("WARNING", "userbot_auth", "پاسخ بله در تایید کد OTP", raw_msg or "EMPTY_GRPC_MESSAGE")
+
+                if "password" in msg_lower or "two_step" in msg_lower or "2fa" in msg_lower:
                     self._pending_auth.needs_password = True
                     return "need_password", "حساب شما دارای رمز دو مرحله‌ای (2FA) بله است. لطفاً رمز حساب بله را ارسال کنید:"
-                if res == AuthErrors.SIGN_UP_NEEDED:
+
+                if any(k in msg_lower for k in ("wrong", "invalid", "mismatch", "incorrect")):
+                    return "retry", f"❌ کد واردشده نادرست است (`{raw_msg}`). لطفاً کد صحیح را دوباره ارسال کنید:"
+
+                if any(k in msg_lower for k in ("expired", "timeout", "restart")):
                     self._pending_auth = None
-                    return "failed", "این شماره هنوز در بله ثبت‌نام نشده است."
+                    return "failed", f"⏰ کد تایید منقضی شده یا نشست ورود بسته شده است (`{raw_msg}`). لطفاً دوباره روی دکمه ورود با کد تایید (OTP) بزنید."
+
+                if "unoccupied" in msg_lower or "sign_up" in msg_lower:
+                    self._pending_auth = None
+                    return "failed", "❌ این شماره هنوز در بله ثبت‌نام نشده است."
+
+                if any(k in msg_lower for k in ("limit", "flood", "many", "block", "ban")):
+                    self._pending_auth = None
+                    return "failed", f"🚫 محدودیت موقت از سمت بله (`{raw_msg}`). لطفاً چند دقیقه صبر کرده و دوباره تلاش کنید."
+
                 self._pending_auth = None
-                return "failed", f"خطای ناشناخته تایید کد: {res.name}"
+                detail = raw_msg if raw_msg else "پاسخ خالی از سرور بله (احتمالاً کد منقضی شده یا درخواستی تکراری بوده است)"
+                return "failed", f"❌ خطای تایید کد از سمت بله: `{detail}`\nلطفاً دوباره دکمه «ورود با کد تایید (OTP)» را بزنید."
+
+            if not isinstance(content, (bytes, bytearray)) or not content:
+                self._pending_auth = None
+                await self.store.add_log("ERROR", "userbot_auth", "پاسخ باینری خالی از ValidateCode")
+                return "failed", "❌ پاسخ خالی از سرور بله دریافت شد. لطفاً دوباره ورود با OTP را آغاز کنید."
+
+            try:
+                self._client._write_session_content(bytes(content))
+                self._client._parse_session_content(bytes(content))
+            except Exception as exc:
+                self._pending_auth = None
+                logger.exception("Failed to parse Bale session payload after OTP validation")
+                await self.store.add_log("ERROR", "userbot_auth", "خطا در پردازش توکن سشن بله", str(exc))
+                return "failed", f"❌ کد تایید شد اما پردازش توکن نشست بله با خطا مواجه شد: {exc}"
 
             self._pending_auth = None
             await self.persist_current_session()
@@ -1498,18 +1568,33 @@ class BaleUserbotManager:
             if not self._client or not self._pending_auth or not self._pending_auth.needs_password:
                 return "failed", "درخواست رمز دو مرحله‌ای فعالی وجود ندارد."
 
+            call = ValidatePassword(password=password.strip(), transaction_hash=self._pending_auth.transaction_hash)
             try:
-                res = await self._client.validate_password(
-                    password=password.strip(), transaction_hash=self._pending_auth.transaction_hash
-                )
+                content = await self._client.session.post(call)
             except BaleClientError as exc:
                 return "failed", f"خطا در تایید رمز دو مرحله‌ای: {exc}"
+            except Exception as exc:
+                return "failed", f"خطای شبکه هنگام تایید رمز دو مرحله‌ای: {exc}"
 
-            if isinstance(res, AuthErrors):
-                if res == AuthErrors.WRONG_PASSWORD:
-                    return "retry", "رمز دو مرحله‌ای اشتباه است. لطفاً دوباره تلاش کنید:"
+            if isinstance(content, str):
+                raw_msg = unquote(content).strip()
+                msg_lower = raw_msg.lower()
+                await self.store.add_log("WARNING", "userbot_auth", "پاسخ بله در تایید رمز دو مرحله‌ای", raw_msg or "EMPTY")
+                if any(k in msg_lower for k in ("wrong", "invalid", "incorrect")):
+                    return "retry", f"❌ رمز دو مرحله‌ای اشتباه است (`{raw_msg}`). لطفاً دوباره تلاش کنید:"
                 self._pending_auth = None
-                return "failed", f"خطای تایید رمز: {res.name}"
+                return "failed", f"❌ خطای تایید رمز دو مرحله‌ای از سمت بله: `{raw_msg or 'پاسخ نامشخص'}`"
+
+            if not isinstance(content, (bytes, bytearray)) or not content:
+                self._pending_auth = None
+                return "failed", "❌ پاسخ خالی از سرور بله هنگام بررسی رمز دو مرحله‌ای دریافت شد."
+
+            try:
+                self._client._write_session_content(bytes(content))
+                self._client._parse_session_content(bytes(content))
+            except Exception as exc:
+                self._pending_auth = None
+                return "failed", f"❌ خطا در پردازش نشست پس از تایید رمز: {exc}"
 
             self._pending_auth = None
             await self.persist_current_session()
@@ -1853,6 +1938,7 @@ class BaleUserbotManager:
             return await self.send_text_post(target_channel_id, text)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 
 # ==============================================================================
