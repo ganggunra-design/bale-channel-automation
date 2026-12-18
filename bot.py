@@ -1,0 +1,3397 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import random
+import re
+import shutil
+import signal
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Tuple, TypeVar
+from urllib.parse import quote
+
+import httpx
+from aiohttp import web
+from baleclient import Client
+from baleclient.enums import AuthErrors, ChatType, GroupType, SendCodeType
+from baleclient.exceptions import BaleClientError, BaleError
+from baleclient.types import FileInput, FullGroup, Message
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from dotenv import load_dotenv
+from PIL import Image
+
+logger = logging.getLogger("bale_automation")
+T = TypeVar("T")
+
+
+# ==============================================================================
+# 1. Text Sanitization, Normalization & 1-in-10 Rule Helpers
+# ==============================================================================
+_PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+_BALE_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:ble\.ir|bale\.ai|web\.bale\.ai)/[A-Za-z0-9_./?=&%-]+",
+    re.IGNORECASE,
+)
+
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z][A-Za-z0-9_]{2,63}")
+
+_SIGNATURE_LINE_RE = re.compile(
+    r"^\s*(?:🆔|📢|📣|📌|🔗|✅|💠|🔻|🔺|👉|👈)?\s*"
+    r"(?:منبع\s*[:：]|کانال\s*[:：]|آیدی\s*[:：]|عضویت\s*[:：]|لینک\s*[:：]|join\s*[:：]|channel\s*[:：])?\s*"
+    r"(?:@?[A-Za-z][A-Za-z0-9_]{2,63}|(?:https?://)?(?:ble\.ir|bale\.ai)/\S+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def translate_digits(value: str) -> str:
+    return value.translate(_PERSIAN_DIGITS)
+
+
+def normalize_phone_number(raw_phone: str) -> int:
+    """Normalize Iranian/international phone numbers to Bale integer format (e.g. 989123456789)."""
+    cleaned = translate_digits(raw_phone or "").strip()
+    digits = re.sub(r"[^\d]", "", cleaned)
+    if digits.startswith("0098"):
+        digits = "98" + digits[4:]
+    elif digits.startswith("0") and len(digits) == 11:
+        digits = "98" + digits[1:]
+    elif digits.startswith("9") and len(digits) == 10:
+        digits = "98" + digits
+
+    if len(digits) < 10 or len(digits) > 15:
+        raise ValueError(f"Invalid phone number format: {raw_phone!r}")
+    return int(digits)
+
+
+def normalize_channel_tag(tag: str) -> str:
+    """Ensure channel ID tag starts with @ (e.g. 'mychannel' -> '@mychannel')."""
+    raw = translate_digits(tag or "").strip()
+    if not raw:
+        return ""
+    link_match = re.match(r"^(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]+)$", raw, re.IGNORECASE)
+    if link_match:
+        raw = link_match.group(1)
+    if raw.startswith("@") or raw.lstrip("-").isdigit():
+        return raw
+    return f"@{raw}"
+
+
+def normalize_channel_ref(ref: str) -> str:
+    """Normalize channel reference (@username, ble.ir/..., ble.ir/join/..., or numeric ID)."""
+    raw = translate_digits(ref or "").strip()
+    if not raw:
+        return ""
+    if "ble.ir/join/" in raw.lower():
+        return raw if raw.lower().startswith("http") else f"https://{raw.lstrip('/')}"
+    m = re.match(r"^(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]+)/?$", raw, re.IGNORECASE)
+    if m:
+        return f"@{m.group(1)}"
+    if raw.lstrip("-").isdigit():
+        return raw
+    return raw if raw.startswith("@") else f"@{raw}"
+
+
+def sanitize_and_rebrand_text(
+    text: str,
+    my_channel_tag: str,
+    extra_source_usernames: Iterable[str] = (),
+) -> str:
+    """Strip source @mentions, Bale links, and attribution footers, replacing with my_channel_tag."""
+    my_tag = normalize_channel_tag(my_channel_tag)
+    if not text:
+        return my_tag if my_tag else ""
+
+    lines = text.strip().splitlines()
+    cleaned_lines: List[str] = []
+
+    extra_patterns = []
+    for uname in extra_source_usernames:
+        clean_u = uname.strip().lstrip("@")
+        if clean_u:
+            extra_patterns.append(re.compile(rf"@?{re.escape(clean_u)}\b", re.IGNORECASE))
+
+    had_source_attribution = False
+    for line in lines:
+        if _SIGNATURE_LINE_RE.match(line):
+            had_source_attribution = True
+            continue
+
+        updated = line
+        if _BALE_LINK_RE.search(updated):
+            had_source_attribution = True
+            updated = _BALE_LINK_RE.sub(my_tag or "", updated)
+
+        if _MENTION_RE.search(updated):
+            had_source_attribution = True
+            updated = _MENTION_RE.sub(my_tag or "", updated)
+
+        for pat in extra_patterns:
+            if pat.search(updated):
+                had_source_attribution = True
+                updated = pat.sub(my_tag or "", updated)
+
+        if my_tag:
+            dup_tag_re = re.compile(rf"(?:{re.escape(my_tag)}\s*){{2,}}")
+            updated = dup_tag_re.sub(f"{my_tag} ", updated)
+        updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
+
+        if re.fullmatch(r"[🆔📢📣📌🔗✅💠🔻🔺👉👈:：\-\s|•·]+", updated):
+            continue
+
+        cleaned_lines.append(updated)
+
+    joined = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines).strip())
+
+    if my_tag:
+        lines_final = joined.splitlines()
+        while lines_final and lines_final[-1].strip() == my_tag:
+            lines_final.pop()
+        body = "\n".join(lines_final).strip()
+        if body:
+            if my_tag not in body or had_source_attribution:
+                return f"{body}\n\n{my_tag}"
+            return body
+        return my_tag
+
+    return joined
+
+
+def apply_one_in_ten_sentence(text: str, post_number: int, custom_sentence: str) -> Tuple[str, bool]:
+    """Append custom_sentence strictly once every 10 copied messages (post_number % 10 == 0)."""
+    sentence = (custom_sentence or "").strip()
+    if post_number > 0 and post_number % 10 == 0 and sentence:
+        base = (text or "").strip()
+        return (f"{base}\n\n{sentence}" if base else sentence), True
+    return (text or "").strip(), False
+
+
+def compute_content_hash(text: str) -> str:
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def chunk_message(text: str, max_length: int = 3900) -> List[str]:
+    """Split long Persian text safely under Bale's 4096-char limit."""
+    if len(text) <= max_length:
+        return [text]
+    chunks: List[str] = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= max_length:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\n", 0, max_length)
+        if split_at < max_length // 2:
+            split_at = max_length
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip()
+    return chunks
+
+
+# ==============================================================================
+# 2. Configuration Loader (Environment Variables)
+# ==============================================================================
+class ConfigurationError(RuntimeError):
+    """Raised when required environment variables are missing or invalid."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    port: int
+    log_level: str
+    bale_bot_token: str
+    env_admin_user_id: Optional[int]
+    env_bale_phone_number: str
+    env_session_secret_password: str
+    supabase_url: str
+    supabase_service_role_key: str
+    gemini_api_key: str
+    freemodel_api_key: str
+    groq_api_key: str
+    mistral_api_key: str
+    gemini_model: str
+    freemodel_base_url: str
+    freemodel_model: str
+    groq_model: str
+    mistral_model: str
+    feature1_interval_minutes: int
+    feature2_interval_minutes: int
+    feature3_interval_minutes: int
+    post_spacing_seconds: int
+    max_media_mb: int
+
+    @property
+    def max_media_bytes(self) -> int:
+        return self.max_media_mb * 1024 * 1024
+
+
+def _require_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ConfigurationError(f"Missing required environment variable: {name}")
+    return value
+
+
+def _optional_int_env(name: str, default: Optional[int] = None) -> Optional[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"Environment variable {name} must be an integer, got: {raw!r}") from exc
+
+
+def load_settings() -> Settings:
+    """
+    Load runtime settings. ADMIN_USER_ID, BALE_PHONE_NUMBER, and SESSION_SECRET_PASSWORD
+    are optional here and registered interactively inside the Bale Control Bot menu.
+    """
+    load_dotenv()
+
+    raw_phone = os.getenv("BALE_PHONE_NUMBER", "").strip()
+    normalized_phone = str(normalize_phone_number(raw_phone)) if raw_phone else ""
+
+    supabase_url = _require_env("SUPABASE_URL").rstrip("/")
+    if not supabase_url.startswith("https://"):
+        raise ConfigurationError("SUPABASE_URL must start with https://")
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    freemodel_key = os.getenv("FREEMODEL_API_KEY", "").strip()
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    mistral_key = os.getenv("MISTRAL_API_KEY", "").strip()
+
+    if not any([gemini_key, freemodel_key, groq_key, mistral_key]):
+        raise ConfigurationError(
+            "At least one AI API key must be set (GEMINI_API_KEY, FREEMODEL_API_KEY, GROQ_API_KEY, or MISTRAL_API_KEY)."
+        )
+
+    return Settings(
+        port=int(_optional_int_env("PORT", 3000) or 3000),
+        log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        bale_bot_token=_require_env("BALE_BOT_TOKEN"),
+        env_admin_user_id=_optional_int_env("ADMIN_USER_ID", None),
+        env_bale_phone_number=normalized_phone,
+        env_session_secret_password=os.getenv("SESSION_SECRET_PASSWORD", "").strip(),
+        supabase_url=supabase_url,
+        supabase_service_role_key=_require_env("SUPABASE_SERVICE_ROLE_KEY"),
+        gemini_api_key=gemini_key,
+        freemodel_api_key=freemodel_key,
+        groq_api_key=groq_key,
+        mistral_api_key=mistral_key,
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        freemodel_base_url=(
+            os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1").strip() or "https://freemodel.in/v1"
+        ).rstrip("/"),
+        freemodel_model=os.getenv("FREEMODEL_MODEL", "claude-haiku-5.5").strip() or "claude-haiku-5.5",
+        groq_model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b",
+        mistral_model=os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip() or "mistral-small-latest",
+        feature1_interval_minutes=max(10, int(_optional_int_env("FEATURE1_INTERVAL_MINUTES", 180) or 180)),
+        feature2_interval_minutes=max(10, int(_optional_int_env("FEATURE2_INTERVAL_MINUTES", 60) or 60)),
+        feature3_interval_minutes=max(30, int(_optional_int_env("FEATURE3_INTERVAL_MINUTES", 360) or 360)),
+        post_spacing_seconds=max(60, int(_optional_int_env("POST_SPACING_SECONDS", 1200) or 1200)),
+        max_media_mb=max(1, int(_optional_int_env("MAX_MEDIA_MB", 45) or 45)),
+    )
+
+
+# ==============================================================================
+# 3. Cryptographic Session Vault (PBKDF2-SHA256 + AES-256-GCM)
+# ==============================================================================
+class SessionDecryptionError(ValueError):
+    """Raised when encrypted session data is tampered with or password is wrong."""
+
+
+class SessionVault:
+    VERSION = 1
+    PBKDF2_ITERATIONS = 310_000
+
+    @classmethod
+    def _derive_key(cls, password: str, salt: bytes) -> bytes:
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=cls.PBKDF2_ITERATIONS,
+        )
+        return kdf.derive(password.encode("utf-8"))
+
+    @classmethod
+    def encrypt_session(cls, raw_session: bytes, password: str, phone_number: str) -> str:
+        if not raw_session:
+            raise ValueError("Session payload cannot be empty.")
+        if not password:
+            raise ValueError("Password cannot be empty.")
+        salt = os.urandom(16)
+        nonce = os.urandom(12)
+        aesgcm = AESGCM(cls._derive_key(password, salt))
+        aad = f"bale-session-v{cls.VERSION}:{phone_number}".encode("utf-8")
+        ciphertext = aesgcm.encrypt(nonce, raw_session, aad)
+        envelope = {
+            "v": cls.VERSION,
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ct": base64.b64encode(ciphertext).decode("ascii"),
+        }
+        return json.dumps(envelope, separators=(",", ":"))
+
+    @classmethod
+    def decrypt_session(cls, encrypted_blob: str, password: str, phone_number: str) -> bytes:
+        try:
+            envelope = json.loads(encrypted_blob)
+            if envelope.get("v") != cls.VERSION:
+                raise SessionDecryptionError("Unsupported session vault version.")
+            salt = base64.b64decode(envelope["salt"])
+            nonce = base64.b64decode(envelope["nonce"])
+            ciphertext = base64.b64decode(envelope["ct"])
+            aesgcm = AESGCM(cls._derive_key(password, salt))
+            aad = f"bale-session-v{cls.VERSION}:{phone_number}".encode("utf-8")
+            return aesgcm.decrypt(nonce, ciphertext, aad)
+        except Exception as exc:
+            raise SessionDecryptionError("Invalid secret password, phone number, or corrupted session.") from exc
+
+    @classmethod
+    def hash_password(cls, password: str) -> str:
+        salt = os.urandom(16)
+        digest = cls._derive_key(password, salt)
+        return f"{base64.b64encode(salt).decode('ascii')}${base64.b64encode(digest).decode('ascii')}"
+
+    @classmethod
+    def verify_password_hash(cls, input_password: str, stored_hash: str) -> bool:
+        try:
+            salt_b64, digest_b64 = stored_hash.split("$", 1)
+            salt = base64.b64decode(salt_b64)
+            expected = base64.b64decode(digest_b64)
+            return hmac.compare_digest(cls._derive_key(input_password, salt), expected)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _recovery_key(bot_token: str) -> bytes:
+        return hashlib.sha256(f"bale-vault-recovery-v1:{bot_token}".encode("utf-8")).digest()
+
+    @classmethod
+    def seal_password_for_recovery(cls, password: str, bot_token: str) -> str:
+        nonce = os.urandom(12)
+        aesgcm = AESGCM(cls._recovery_key(bot_token))
+        ct = aesgcm.encrypt(nonce, password.encode("utf-8"), b"bale-vault-recovery")
+        return json.dumps(
+            {
+                "v": 1,
+                "n": base64.b64encode(nonce).decode("ascii"),
+                "c": base64.b64encode(ct).decode("ascii"),
+            },
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def unseal_password_for_recovery(cls, sealed_blob: str, bot_token: str) -> str:
+        try:
+            data = json.loads(sealed_blob)
+            nonce = base64.b64decode(data["n"])
+            ct = base64.b64decode(data["c"])
+            aesgcm = AESGCM(cls._recovery_key(bot_token))
+            return aesgcm.decrypt(nonce, ct, b"bale-vault-recovery").decode("utf-8")
+        except Exception as exc:
+            raise SessionDecryptionError("Failed to unseal vault recovery key.") from exc
+
+    @classmethod
+    def verify_credentials(
+        cls,
+        input_phone: str,
+        input_password: str,
+        expected_phone: str,
+        *,
+        expected_password: str = "",
+        expected_password_hash: str = "",
+    ) -> bool:
+        phone_ok = hmac.compare_digest(
+            hashlib.sha256(input_phone.encode("utf-8")).digest(),
+            hashlib.sha256(expected_phone.encode("utf-8")).digest(),
+        )
+        if not phone_ok:
+            return False
+        if expected_password_hash:
+            return cls.verify_password_hash(input_password, expected_password_hash)
+        if expected_password:
+            return hmac.compare_digest(
+                hashlib.sha256(input_password.encode("utf-8")).digest(),
+                hashlib.sha256(expected_password.encode("utf-8")).digest(),
+            )
+        return False
+
+
+# ==============================================================================
+# 4. Supabase PostgREST Persistence Layer (HTTPS / IPv4-Safe)
+# ==============================================================================
+class SupabaseError(RuntimeError):
+    """Raised when a Supabase PostgREST operation fails after retries."""
+
+
+class SupabaseStore:
+    def __init__(self, supabase_url: str, service_role_key: str) -> None:
+        self.base_url = f"{supabase_url.rstrip('/')}/rest/v1"
+        self.headers = {
+            "apikey": service_role_key,
+            "Authorization": f"Bearer {service_role_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def start(self) -> None:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self.headers,
+                timeout=httpx.Timeout(20.0, connect=10.0),
+            )
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        json_body: Any = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        retries: int = 3,
+    ) -> Any:
+        await self.start()
+        assert self._client is not None
+        headers = dict(self.headers)
+        if extra_headers:
+            headers.update(extra_headers)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, retries + 1):
+            try:
+                resp = await self._client.request(
+                    method=method,
+                    url=path,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                )
+                if resp.status_code >= 500 and attempt < retries:
+                    await asyncio.sleep(0.75 * (2 ** (attempt - 1)))
+                    continue
+                if resp.status_code >= 400:
+                    raise SupabaseError(f"Supabase {method} {path} failed ({resp.status_code}): {resp.text[:400]}")
+                if not resp.text or resp.status_code == 204:
+                    return None
+                return resp.json()
+            except (httpx.RequestError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < retries:
+                    await asyncio.sleep(0.75 * (2 ** (attempt - 1)))
+                    continue
+                raise SupabaseError(f"Supabase network error on {method} {path}: {exc}") from exc
+
+        raise SupabaseError(f"Supabase request exhausted retries: {last_exc}")
+
+    async def health_check(self) -> bool:
+        try:
+            await self._request("GET", "/bale_bot_settings", params={"select": "id", "limit": "1"}, retries=1)
+            return True
+        except Exception:
+            return False
+
+    async def get_settings(self) -> Dict[str, Any]:
+        rows = await self._request("GET", "/bale_bot_settings", params={"id": "eq.1", "select": "*"})
+        if rows:
+            return rows[0]
+        created = await self._request(
+            "POST",
+            "/bale_bot_settings",
+            json_body={"id": 1},
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+        )
+        return created[0] if isinstance(created, list) and created else {"id": 1}
+
+    async def update_settings(self, **fields: Any) -> Dict[str, Any]:
+        payload = dict(fields)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        rows = await self._request(
+            "PATCH",
+            "/bale_bot_settings",
+            params={"id": "eq.1"},
+            json_body=payload,
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return rows[0] if rows else await self.get_settings()
+
+    async def increment_copy_counter(self) -> int:
+        settings = await self.get_settings()
+        new_val = int(settings.get("copy_counter", 0)) + 1
+        await self.update_settings(copy_counter=new_val)
+        return new_val
+
+    async def get_session(self, phone_number: str) -> Optional[Dict[str, Any]]:
+        rows = await self._request(
+            "GET",
+            "/bale_bot_sessions",
+            params={"phone_number": f"eq.{phone_number}", "select": "*"},
+        )
+        return rows[0] if rows else None
+
+    async def upsert_session(
+        self,
+        phone_number: str,
+        encrypted_session: str,
+        bale_user_id: Optional[int],
+        account_name: str,
+        is_active: bool = True,
+    ) -> Dict[str, Any]:
+        payload = {
+            "phone_number": phone_number,
+            "encrypted_session": encrypted_session,
+            "bale_user_id": bale_user_id,
+            "account_name": account_name,
+            "is_active": is_active,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        rows = await self._request(
+            "POST",
+            "/bale_bot_sessions",
+            json_body=payload,
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+        )
+        return rows[0] if rows else payload
+
+    async def delete_session(self, phone_number: str) -> None:
+        await self._request("DELETE", "/bale_bot_sessions", params={"phone_number": f"eq.{phone_number}"})
+
+    async def list_channels(self, feature_type: str, active_only: bool = True) -> List[Dict[str, Any]]:
+        params: Dict[str, str] = {
+            "feature_type": f"eq.{feature_type}",
+            "select": "*",
+            "order": "added_at.asc",
+        }
+        if active_only:
+            params["is_active"] = "eq.true"
+        return await self._request("GET", "/bale_bot_channels", params=params) or []
+
+    async def add_channel(
+        self,
+        feature_type: str,
+        channel_ref: str,
+        channel_id: Optional[int] = None,
+        channel_username: str = "",
+        channel_title: str = "",
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        payload = {
+            "feature_type": feature_type,
+            "channel_ref": channel_ref,
+            "channel_id": channel_id,
+            "channel_username": channel_username,
+            "channel_title": channel_title,
+            "is_active": True,
+            "notes": notes,
+        }
+        rows = await self._request(
+            "POST",
+            "/bale_bot_channels",
+            params={"on_conflict": "feature_type,channel_ref"},
+            json_body=payload,
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+        )
+        return rows[0] if rows else payload
+
+    async def remove_channel(self, channel_uuid: str) -> None:
+        await self._request("DELETE", "/bale_bot_channels", params={"id": f"eq.{channel_uuid}"})
+
+    async def remove_channel_by_ref(self, feature_type: str, channel_ref: str) -> None:
+        await self._request(
+            "DELETE",
+            "/bale_bot_channels",
+            params={"feature_type": f"eq.{feature_type}", "channel_ref": f"eq.{channel_ref}"},
+        )
+
+    async def get_processed_message_ids(self, pipeline: str, source_channel_id: int) -> set[int]:
+        rows = await self._request(
+            "GET",
+            "/bale_bot_processed_posts",
+            params={
+                "pipeline": f"eq.{pipeline}",
+                "source_channel_id": f"eq.{source_channel_id}",
+                "select": "message_id",
+                "order": "processed_at.desc",
+                "limit": "500",
+            },
+        )
+        return {int(r["message_id"]) for r in (rows or [])}
+
+    async def mark_post_processed(
+        self,
+        pipeline: str,
+        source_channel_id: int,
+        message_id: int,
+        message_date: Optional[int] = None,
+        content_hash: str = "",
+    ) -> None:
+        payload = {
+            "pipeline": pipeline,
+            "source_channel_id": source_channel_id,
+            "message_id": message_id,
+            "message_date": message_date,
+            "content_hash": content_hash,
+        }
+        await self._request(
+            "POST",
+            "/bale_bot_processed_posts",
+            params={"on_conflict": "pipeline,source_channel_id,message_id"},
+            json_body=payload,
+            extra_headers={"Prefer": "resolution=ignore-duplicates"},
+        )
+
+    async def enqueue_publish_item(
+        self,
+        pipeline: str,
+        target_channel_id: int,
+        text_content: str,
+        scheduled_for: datetime,
+        media_url: Optional[str] = None,
+        media_type: str = "text",
+        source_notes: str = "",
+    ) -> Dict[str, Any]:
+        payload = {
+            "pipeline": pipeline,
+            "target_channel_id": target_channel_id,
+            "text_content": text_content,
+            "media_url": media_url,
+            "media_type": media_type,
+            "source_notes": source_notes,
+            "scheduled_for": scheduled_for.astimezone(timezone.utc).isoformat(),
+            "status": "pending",
+        }
+        rows = await self._request(
+            "POST",
+            "/bale_bot_publish_queue",
+            json_body=payload,
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return rows[0] if rows else payload
+
+    async def get_latest_pending_schedule(self) -> Optional[datetime]:
+        rows = await self._request(
+            "GET",
+            "/bale_bot_publish_queue",
+            params={"status": "eq.pending", "select": "scheduled_for", "order": "scheduled_for.desc", "limit": "1"},
+        )
+        if not rows:
+            return None
+        return datetime.fromisoformat(rows[0]["scheduled_for"].replace("Z", "+00:00"))
+
+    async def count_pending_queue(self) -> int:
+        rows = await self._request("GET", "/bale_bot_publish_queue", params={"status": "eq.pending", "select": "id"})
+        return len(rows or [])
+
+    async def get_due_queue_items(self, limit: int = 5) -> List[Dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        return (
+            await self._request(
+                "GET",
+                "/bale_bot_publish_queue",
+                params={
+                    "status": "eq.pending",
+                    "scheduled_for": f"lte.{now_iso}",
+                    "select": "*",
+                    "order": "scheduled_for.asc",
+                    "limit": str(limit),
+                },
+            )
+            or []
+        )
+
+    async def update_queue_item(self, item_id: str, **fields: Any) -> None:
+        await self._request("PATCH", "/bale_bot_publish_queue", params={"id": f"eq.{item_id}"}, json_body=fields)
+
+    async def add_log(self, level: str, component: str, message: str, details: str = "") -> None:
+        lvl = level.upper()
+        if lvl not in ("INFO", "WARNING", "ERROR"):
+            lvl = "INFO"
+        try:
+            await self._request(
+                "POST",
+                "/bale_bot_logs",
+                json_body={
+                    "level": lvl,
+                    "component": component[:80],
+                    "message": message[:1000],
+                    "details": details[:3000],
+                },
+                retries=1,
+            )
+        except Exception as exc:
+            logger.debug("Failed to persist log to Supabase: %s", exc)
+
+    async def get_recent_logs(self, limit: int = 15, errors_only: bool = False) -> List[Dict[str, Any]]:
+        params: Dict[str, str] = {"select": "*", "order": "created_at.desc", "limit": str(limit)}
+        if errors_only:
+            params["level"] = "eq.ERROR"
+        return await self._request("GET", "/bale_bot_logs", params=params) or []
+
+    @staticmethod
+    def encode_param(val: str) -> str:
+        return quote(val, safe="")
+
+
+# ==============================================================================
+# 5. Multi-Provider AI Orchestrator (Highest IQ / Lowest Token Cost)
+# ==============================================================================
+@dataclass
+class AIResponse:
+    provider: str
+    model: str
+    text: str
+    grounded_urls: List[str]
+
+
+class AIEngineError(RuntimeError):
+    """Raised when all configured AI providers fail."""
+
+
+class AIEngine:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def start(self) -> None:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(75.0, connect=15.0))
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+
+    async def _call_gemini(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        use_search: bool = False,
+        temperature: float = 0.7,
+        max_tokens: int = 1600,
+    ) -> AIResponse:
+        if not self.settings.gemini_api_key:
+            raise AIEngineError("GEMINI_API_KEY not configured")
+        await self.start()
+        assert self._client is not None
+
+        models_to_try = [self.settings.gemini_model, "gemini-3.8-flash"]
+        seen: set[str] = set()
+        ordered_models = [m for m in models_to_try if not (m in seen or seen.add(m))]
+
+        last_err: Optional[Exception] = None
+        for model in ordered_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            gen_cfg: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
+            if "gemini-4" in model or "gemini-3" in model:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+
+            payload: Dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+            if use_search:
+                payload["tools"] = [{"google_search": {}}]
+
+            try:
+                resp = await self._client.post(
+                    url,
+                    headers={"x-goog-api-key": self.settings.gemini_api_key, "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if resp.status_code >= 400:
+                    raise AIEngineError(f"Gemini {model} HTTP {resp.status_code}: {resp.text[:300]}")
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    raise AIEngineError(f"Gemini {model} returned no candidates")
+
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")).strip()
+                if not text:
+                    raise AIEngineError(f"Gemini {model} returned empty text")
+
+                urls: List[str] = []
+                grounding = candidates[0].get("groundingMetadata") or {}
+                for chunk in grounding.get("groundingChunks") or []:
+                    web_info = chunk.get("web") if isinstance(chunk, dict) else None
+                    if web_info and web_info.get("uri"):
+                        urls.append(web_info["uri"])
+
+                return AIResponse(provider="gemini", model=model, text=text, grounded_urls=urls)
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        raise AIEngineError(f"Gemini failed: {last_err}")
+
+    async def _call_freemodel(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 1600,
+    ) -> AIResponse:
+        if not self.settings.freemodel_api_key:
+            raise AIEngineError("FREEMODEL_API_KEY not configured")
+        await self.start()
+        assert self._client is not None
+
+        models_to_try = [
+            self.settings.freemodel_model,
+            "claude-haiku-5.5",
+            "deepseek-v4.1-flash-1017",
+            "glm-5.3-flash",
+        ]
+        seen: set[str] = set()
+        ordered_models = [m for m in models_to_try if not (m in seen or seen.add(m))]
+
+        last_err: Optional[Exception] = None
+        for model in ordered_models:
+            try:
+                resp = await self._client.post(
+                    f"{self.settings.freemodel_base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.settings.freemodel_api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise AIEngineError(f"FreeModel {model} HTTP {resp.status_code}: {resp.text[:300]}")
+                data = resp.json()
+                text = (data["choices"][0]["message"]["content"] or "").strip()
+                if not text:
+                    raise AIEngineError(f"FreeModel {model} returned empty content")
+                return AIResponse(provider="freemodel", model=model, text=text, grounded_urls=[])
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        raise AIEngineError(f"FreeModel failed: {last_err}")
+
+    async def _call_groq(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        use_search: bool = False,
+        temperature: float = 0.7,
+        max_tokens: int = 1600,
+    ) -> AIResponse:
+        if not self.settings.groq_api_key:
+            raise AIEngineError("GROQ_API_KEY not configured")
+        await self.start()
+        assert self._client is not None
+
+        model = "openai/gpt-oss-120b" if use_search else self.settings.groq_model
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_completion_tokens": max_tokens,
+        }
+        if "qwen3" in model.lower() or "gpt-oss" in model.lower():
+            payload["reasoning_effort"] = "low"
+        if use_search:
+            payload["tools"] = [{"type": "browser_search"}]
+            payload["tool_choice"] = "auto"
+
+        resp = await self._client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {self.settings.groq_api_key}", "Content-Type": "application/json"},
+            json=payload,
+        )
+        if resp.status_code >= 400:
+            raise AIEngineError(f"Groq {model} HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+        if not text:
+            raise AIEngineError("Groq returned empty content")
+        return AIResponse(provider="groq", model=model, text=text, grounded_urls=[])
+
+    async def _call_mistral(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        use_search: bool = False,
+        temperature: float = 0.7,
+        max_tokens: int = 1600,
+    ) -> AIResponse:
+        if not self.settings.mistral_api_key:
+            raise AIEngineError("MISTRAL_API_KEY not configured")
+        await self.start()
+        assert self._client is not None
+
+        if use_search:
+            try:
+                conv_model = "mistral-medium-latest"
+                conv_resp = await self._client.post(
+                    "https://api.mistral.ai/v1/conversations",
+                    headers={"Authorization": f"Bearer {self.settings.mistral_api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": conv_model,
+                        "instructions": system_prompt,
+                        "inputs": user_prompt,
+                        "tools": [{"type": "web_search"}],
+                    },
+                )
+                if conv_resp.status_code < 400:
+                    cdata = conv_resp.json()
+                    collected: List[str] = []
+                    for out in cdata.get("outputs") or []:
+                        if isinstance(out, dict):
+                            content = out.get("content")
+                            if isinstance(content, str):
+                                collected.append(content)
+                            elif isinstance(content, list):
+                                for item in content:
+                                    if isinstance(item, dict) and item.get("text"):
+                                        collected.append(item["text"])
+                    joined = "\n".join(collected).strip()
+                    if joined:
+                        return AIResponse(provider="mistral_conversations", model=conv_model, text=joined, grounded_urls=[])
+            except Exception as exc:
+                logger.debug("Mistral conversations web_search fallback: %s", exc)
+
+        resp = await self._client.post(
+            "https://api.mistral.ai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {self.settings.mistral_api_key}", "Content-Type": "application/json"},
+            json={
+                "model": self.settings.mistral_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
+        if resp.status_code >= 400:
+            raise AIEngineError(f"Mistral HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+        if not text:
+            raise AIEngineError("Mistral returned empty content")
+        return AIResponse(provider="mistral", model=self.settings.mistral_model, text=text, grounded_urls=[])
+
+    async def generate_with_failover(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        prefer_search: bool = False,
+        temperature: float = 0.7,
+        max_tokens: int = 1600,
+    ) -> AIResponse:
+        if prefer_search:
+            order = [
+                ("gemini_search", lambda: self._call_gemini(system_prompt, user_prompt, use_search=True, temperature=temperature, max_tokens=max_tokens)),
+                ("groq_search", lambda: self._call_groq(system_prompt, user_prompt, use_search=True, temperature=temperature, max_tokens=max_tokens)),
+                ("mistral_search", lambda: self._call_mistral(system_prompt, user_prompt, use_search=True, temperature=temperature, max_tokens=max_tokens)),
+                ("freemodel", lambda: self._call_freemodel(system_prompt, user_prompt, temperature=temperature, max_tokens=max_tokens)),
+            ]
+        else:
+            order = [
+                ("freemodel", lambda: self._call_freemodel(system_prompt, user_prompt, temperature=temperature, max_tokens=max_tokens)),
+                ("gemini", lambda: self._call_gemini(system_prompt, user_prompt, use_search=False, temperature=temperature, max_tokens=max_tokens)),
+                ("groq", lambda: self._call_groq(system_prompt, user_prompt, use_search=False, temperature=temperature, max_tokens=max_tokens)),
+                ("mistral", lambda: self._call_mistral(system_prompt, user_prompt, use_search=False, temperature=temperature, max_tokens=max_tokens)),
+            ]
+
+        errors: List[str] = []
+        for name, caller in order:
+            for attempt in range(1, 3):
+                try:
+                    return await caller()
+                except Exception as exc:
+                    errors.append(f"{name}#{attempt}: {exc}")
+                    if attempt == 1:
+                        await asyncio.sleep(1.0)
+        raise AIEngineError(" | ".join(errors))
+
+    @staticmethod
+    def extract_json_object(raw_text: str) -> Dict[str, Any]:
+        cleaned = raw_text.strip()
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+        if fenced:
+            cleaned = fenced.group(1)
+        else:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                cleaned = cleaned[start : end + 1]
+        return json.loads(cleaned)
+
+    @staticmethod
+    def _compact_snippets(snippets: List[str], *, max_items: int, max_chars_each: int) -> str:
+        trimmed: List[str] = []
+        seen: set[str] = set()
+        for raw in snippets:
+            clean = re.sub(r"\s+", " ", (raw or "").strip())
+            if not clean:
+                continue
+            clipped = clean[:max_chars_each]
+            if clipped in seen:
+                continue
+            seen.add(clipped)
+            trimmed.append(clipped)
+            if len(trimmed) >= max_items:
+                break
+        return "\n".join(trimmed)
+
+    async def generate_original_posts_from_inspiration(
+        self,
+        inspiration_snippets: List[str],
+        channel_title: str,
+        channel_tag: str,
+        detected_niche: str,
+        post_count: int = 3,
+    ) -> List[Dict[str, str]]:
+        context_block = self._compact_snippets(inspiration_snippets, max_items=18, max_chars_each=380)
+        system_prompt = (
+            "سردبیر خلاق کانال فارسی بله هستی. از پست‌های زیر فقط ایده بگیر (کپی ممنوع) "
+            "و پست‌های اورجینال، جذاب و فارسی روان بنویس. در صورت نیاز از جست‌وجوی وب برای داده/تصویر عمومی معتبر استفاده کن. "
+            "فقط JSON معتبر برگردان."
+        )
+        user_prompt = (
+            f"کانال: {channel_title or 'کانال فارسی'} ({channel_tag or '@channel'}) | حوزه: {detected_niche or 'عمومی'}\n"
+            f"الهام‌ها:\n{context_block}\n\n"
+            f"دقیقاً {post_count} پست جدید به شکل JSON بساز:\n"
+            '{"ideas_summary":"خلاصه کوتاه","posts":[{"title":"تیتر","body":"متن کامل فارسی + '
+            f'{channel_tag or "@channel"}","supplementary_media_url":"","reference_note":""' + "}]}"
+        )
+
+        resp = await self.generate_with_failover(
+            system_prompt, user_prompt, prefer_search=True, temperature=0.75, max_tokens=1650
+        )
+        try:
+            parsed = self.extract_json_object(resp.text)
+            posts = parsed.get("posts") or []
+            if isinstance(posts, list) and posts:
+                return [
+                    {
+                        "title": str(p.get("title", "")).strip(),
+                        "body": str(p.get("body", "")).strip(),
+                        "supplementary_media_url": str(p.get("supplementary_media_url", "")).strip(),
+                        "reference_note": str(p.get("reference_note", "")).strip(),
+                    }
+                    for p in posts
+                    if str(p.get("body", "")).strip()
+                ]
+        except Exception:
+            repair_resp = await self.generate_with_failover(
+                "فقط متن را به JSON {ideas_summary, posts:[{title, body, supplementary_media_url, reference_note}]} تبدیل کن.",
+                resp.text[:3500],
+                prefer_search=False,
+                temperature=0.2,
+                max_tokens=1200,
+            )
+            parsed = self.extract_json_object(repair_resp.text)
+            posts = parsed.get("posts") or []
+            return [
+                {
+                    "title": str(p.get("title", "")).strip(),
+                    "body": str(p.get("body", "")).strip(),
+                    "supplementary_media_url": str(p.get("supplementary_media_url", "")).strip(),
+                    "reference_note": str(p.get("reference_note", "")).strip(),
+                }
+                for p in posts
+                if str(p.get("body", "")).strip()
+            ]
+        return []
+
+    async def infer_channel_niche(
+        self,
+        channel_title: str,
+        channel_about: str,
+        recent_posts: List[str],
+    ) -> Dict[str, Any]:
+        posts_text = self._compact_snippets(recent_posts, max_items=12, max_chars_each=260) or "بدون پست قبلی"
+        system_prompt = "تحلیلگر برند در پیام‌رسان بله هستی. موضوع دقیق کانال را تشخیص بده و فقط JSON معتبر بده."
+        user_prompt = (
+            f"عنوان: {channel_title}\nبیو: {(channel_about or '')[:220]}\nپست‌ها:\n{posts_text}\n\n"
+            'JSON: {"niche_title":"نام حوزه به فارسی","niche_description":"توضیح کوتاه","search_keywords":["کلمه۱","کلمه۲","کلمه۳"]}'
+        )
+        resp = await self.generate_with_failover(
+            system_prompt, user_prompt, prefer_search=False, temperature=0.3, max_tokens=450
+        )
+        return self.extract_json_object(resp.text)
+
+    async def discover_competitor_candidates_via_web(
+        self,
+        niche_title: str,
+        keywords: List[str],
+        exclude_username: str = "",
+    ) -> List[str]:
+        kw_str = "، ".join(keywords[:5])
+        system_prompt = "پژوهشگر کانال‌های پیام‌رسان بله (ble.ir) هستی. با جست‌وجوی وب آیدی/لینک کانال‌های هم‌حوزه را فقط به صورت JSON برگردان."
+        user_prompt = (
+            f"حوزه: {niche_title} | کلیدواژه: {kw_str} | حذف خودی: {exclude_username}\n"
+            'در وب دنبال کانال‌های بله (ble.ir و @username) بگرد و فقط بده: {"candidates":["@ch1","ble.ir/ch2"]}'
+        )
+        resp = await self.generate_with_failover(
+            system_prompt, user_prompt, prefer_search=True, temperature=0.3, max_tokens=550
+        )
+
+        candidates: List[str] = []
+        try:
+            parsed = self.extract_json_object(resp.text)
+            for item in parsed.get("candidates") or []:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+        except Exception:
+            pass
+
+        raw_pool = resp.text + "\n" + "\n".join(resp.grounded_urls)
+        for match in re.findall(r"(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]{3,64})", raw_pool, re.IGNORECASE):
+            if match.lower() not in ("join", "login", "web"):
+                candidates.append(f"@{match}")
+        for match in re.findall(r"(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_]{3,63})", raw_pool):
+            candidates.append(f"@{match}")
+
+        deduped: List[str] = []
+        seen = {exclude_username.lstrip("@").lower()} if exclude_username else set()
+        for cand in candidates:
+            norm = cand.strip().lstrip("@").lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                deduped.append(cand.strip())
+        return deduped[:15]
+
+    async def generate_competitive_posts(
+        self,
+        niche_title: str,
+        competitor_posts: List[str],
+        channel_title: str,
+        channel_tag: str,
+        post_count: int = 2,
+    ) -> Dict[str, Any]:
+        comp_block = self._compact_snippets(competitor_posts, max_items=15, max_chars_each=340)
+        system_prompt = (
+            "استراتژیست محتوای بله هستی. ترند و خلأ پست‌های رقبا را خلاصه کن و پست‌های برتر و اورجینال فارسی بنویس. "
+            "فقط JSON معتبر برگردان."
+        )
+        user_prompt = (
+            f"حوزه: {niche_title} | کانال: {channel_title} ({channel_tag})\n"
+            f"پست رقبا:\n{comp_block}\n\n"
+            f"دقیقاً {post_count} پست جدید بساز:\n"
+            '{"trend_analysis":"تحلیل کوتاه","posts":[{"title":"عنوان","body":"متن فارسی + '
+            f'{channel_tag}","supplementary_media_url":""' + "}]}"
+        )
+        resp = await self.generate_with_failover(
+            system_prompt, user_prompt, prefer_search=True, temperature=0.7, max_tokens=1400
+        )
+        try:
+            return self.extract_json_object(resp.text)
+        except Exception:
+            repair = await self.generate_with_failover(
+                "به JSON {trend_analysis, posts:[{title, body, supplementary_media_url}]} تبدیل کن.",
+                resp.text[:3500],
+                prefer_search=False,
+                temperature=0.2,
+                max_tokens=1000,
+            )
+            return self.extract_json_object(repair.text)
+
+
+# ==============================================================================
+# 6. Personal Bale Account Engine (Engine B via Foad-KhAb/baleclient)
+# ==============================================================================
+@dataclass
+class PendingAuthState:
+    phone_int: int
+    transaction_hash: str
+    needs_password: bool = False
+    next_code_type: Optional[SendCodeType] = None
+
+
+@dataclass
+class ResolvedChannel:
+    channel_id: int
+    title: str
+    username: str
+    about: str
+    members_count: int
+    is_channel: bool
+
+
+class UserbotUnavailableError(RuntimeError):
+    """Raised when the personal Bale Userbot session is not connected or locked."""
+
+
+class BaleUserbotManager:
+    def __init__(self, settings: Settings, store: SupabaseStore) -> None:
+        self.settings = settings
+        self.store = store
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="bale_session_"))
+        self._active_phone: str = settings.env_bale_phone_number
+        self._client: Optional[Client] = None
+        self._client_lock = asyncio.Lock()
+        self._pending_auth: Optional[PendingAuthState] = None
+        self._connected = False
+
+    def _session_file_for(self, phone: str) -> Path:
+        safe = re.sub(r"[^\d]", "", phone or "") or "default"
+        return self._temp_dir / f"{safe}.bale"
+
+    async def _resolve_credentials(self) -> Tuple[str, str]:
+        cfg = await self.store.get_settings()
+        phone = (cfg.get("bale_phone_number") or self.settings.env_bale_phone_number or "").strip()
+        password = ""
+        sealed = (cfg.get("vault_sealed_password") or "").strip()
+        if sealed:
+            try:
+                password = SessionVault.unseal_password_for_recovery(sealed, self.settings.bale_bot_token)
+            except SessionDecryptionError as exc:
+                logger.warning("Could not unseal stored vault recovery password: %s", exc)
+        if not password:
+            password = self.settings.env_session_secret_password
+        return phone, password
+
+    @property
+    def is_authenticated(self) -> bool:
+        return bool(self._client is not None and getattr(self._client, "_me", None) is not None)
+
+    @property
+    def is_connected(self) -> bool:
+        if not self.is_authenticated or self._client is None:
+            return False
+        try:
+            return bool(self._client.session.running and not self._client.session.is_closed())
+        except Exception:
+            return False
+
+    @property
+    def account_summary(self) -> str:
+        if not self.is_authenticated or self._client is None:
+            return "متصل نیست"
+        me = self._client.me
+        return f"{me.name or 'حساب شخصی'} (شناسه: {me.id})"
+
+    async def restore_from_supabase(self) -> bool:
+        async with self._client_lock:
+            phone, password = await self._resolve_credentials()
+            if not phone or not password:
+                logger.info("Userbot credentials not yet registered; awaiting in-bot onboarding.")
+                return False
+
+            row = await self.store.get_session(phone)
+            if not row or not row.get("encrypted_session"):
+                logger.info("No saved encrypted session found in Supabase for configured phone.")
+                return False
+
+            try:
+                raw_bytes = SessionVault.decrypt_session(row["encrypted_session"], password, phone)
+            except SessionDecryptionError as exc:
+                logger.error("Failed to decrypt saved Bale session: %s", exc)
+                await self.store.add_log("ERROR", "userbot", "خطا در رمزگشایی سشن ذخیره‌شده", str(exc))
+                return False
+
+            await self._stop_client_locked()
+            self._active_phone = phone
+            session_path = self._session_file_for(phone)
+            session_path.write_bytes(raw_bytes)
+            client = Client(session_file=session_path, show_update_errors=False)
+            if getattr(client, "_me", None) is None:
+                logger.warning("Decrypted session file did not contain valid Bale auth data.")
+                return False
+
+            self._client = client
+            await client.start(run_in_background=True, signal_handling=False)
+            await asyncio.sleep(1.5)
+            self._connected = True
+            logger.info("Bale Userbot restored silently from Supabase: %s", self.account_summary)
+            await self.store.add_log(
+                "INFO", "userbot", "بازیابی خودکار سشن یوزربات از Supabase با موفقیت انجام شد.", self.account_summary
+            )
+            return True
+
+    async def persist_current_session(self) -> None:
+        if not self._client:
+            return
+        phone, password = await self._resolve_credentials()
+        if not phone:
+            phone = self._active_phone
+        session_path = self._session_file_for(phone)
+        if not session_path.exists() or not phone or not password:
+            return
+        raw_bytes = session_path.read_bytes()
+        if not raw_bytes:
+            return
+        encrypted = SessionVault.encrypt_session(raw_bytes, password, phone)
+        me = getattr(self._client, "_me", None)
+        await self.store.upsert_session(
+            phone_number=phone,
+            encrypted_session=encrypted,
+            bale_user_id=getattr(me, "id", None),
+            account_name=getattr(me, "name", "") or "",
+            is_active=True,
+        )
+
+    async def update_session_credentials(
+        self,
+        old_phone: str,
+        old_password: str,
+        new_phone: str,
+        new_password: str,
+    ) -> str:
+        async with self._client_lock:
+            if new_phone != old_phone:
+                if self._client and self.is_authenticated:
+                    try:
+                        await self._client.sign_out(delete_session=True)
+                    except Exception:
+                        await self._stop_client_locked()
+                else:
+                    await self._stop_client_locked()
+                if old_phone:
+                    self._session_file_for(old_phone).unlink(missing_ok=True)
+                    await self.store.delete_session(old_phone)
+                self._active_phone = new_phone
+                return "phone_changed_cleared"
+
+            if not old_phone or not new_password:
+                return "unchanged"
+
+            row = await self.store.get_session(old_phone)
+            raw_bytes: Optional[bytes] = None
+            if row and row.get("encrypted_session") and old_password:
+                try:
+                    raw_bytes = SessionVault.decrypt_session(row["encrypted_session"], old_password, old_phone)
+                except SessionDecryptionError:
+                    raw_bytes = None
+            if raw_bytes is None:
+                local_path = self._session_file_for(old_phone)
+                if local_path.exists():
+                    raw_bytes = local_path.read_bytes()
+
+            if not raw_bytes:
+                return "no_session"
+
+            reencrypted = SessionVault.encrypt_session(raw_bytes, new_password, new_phone)
+            me = getattr(self._client, "_me", None)
+            await self.store.upsert_session(
+                phone_number=new_phone,
+                encrypted_session=reencrypted,
+                bale_user_id=(row or {}).get("bale_user_id") or getattr(me, "id", None),
+                account_name=(row or {}).get("account_name") or (getattr(me, "name", "") or ""),
+                is_active=True,
+            )
+            return "reencrypted"
+
+    async def _stop_client_locked(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.stop()
+            except Exception as exc:
+                logger.debug("Ignoring error stopping previous baleclient instance: %s", exc)
+            self._client = None
+        self._connected = False
+
+    async def shutdown(self) -> None:
+        async with self._client_lock:
+            try:
+                if self.is_authenticated:
+                    await self.persist_current_session()
+            except Exception as exc:
+                logger.debug("Failed to persist session on shutdown: %s", exc)
+            await self._stop_client_locked()
+        shutil.rmtree(self._temp_dir, ignore_errors=True)
+
+    async def begin_otp_login(self, phone_override: Optional[int] = None) -> Tuple[bool, str]:
+        async with self._client_lock:
+            await self._stop_client_locked()
+            phone_str, _ = await self._resolve_credentials()
+            if phone_override:
+                phone_int = phone_override
+                phone_str = str(phone_override)
+            elif phone_str.isdigit():
+                phone_int = int(phone_str)
+            else:
+                return False, "❌ شماره موبایل بله هنوز در سیستم ثبت نشده است. لطفاً ابتدا از «تنظیمات ثبت‌نام و امنیت» شماره را ثبت کنید."
+
+            self._active_phone = phone_str
+            session_path = self._session_file_for(phone_str)
+            if session_path.exists():
+                session_path.unlink(missing_ok=True)
+            client = Client(session_file=session_path, show_update_errors=False)
+            self._client = client
+
+            resp = await client.start_phone_auth(phone_number=phone_int)
+            if isinstance(resp, AuthErrors):
+                return False, f"خطای احراز هویت بله هنگام ارسال کد: {resp.name}"
+
+            self._pending_auth = PendingAuthState(
+                phone_int=phone_int,
+                transaction_hash=resp.transaction_hash,
+                needs_password=False,
+                next_code_type=resp.next_send_code_type,
+            )
+            return True, f"کد تایید به شماره `{phone_int}` در بله / پیامک ارسال شد.\nلطفاً کد تایید دریافت‌شده را ارسال کنید:"
+
+    async def submit_otp_code(self, raw_code: str) -> Tuple[str, str]:
+        async with self._client_lock:
+            if not self._client or not self._pending_auth:
+                return "failed", "درخواست ورود فعالی وجود ندارد. لطفاً دوباره ورود را آغاز کنید."
+
+            code = translate_digits(raw_code).strip()
+            try:
+                res = await self._client.validate_code(code=code, transaction_hash=self._pending_auth.transaction_hash)
+            except BaleClientError as exc:
+                return "failed", f"خطای ارتباط با بله هنگام بررسی کد: {exc}"
+
+            if isinstance(res, AuthErrors):
+                if res == AuthErrors.WRONG_CODE:
+                    return "retry", "کد واردشده اشتباه است. لطفاً کد صحیح را دوباره ارسال کنید:"
+                if res == AuthErrors.PASSWORD_NEEDED:
+                    self._pending_auth.needs_password = True
+                    return "need_password", "حساب شما دارای رمز دو مرحله‌ای (2FA) بله است. لطفاً رمز حساب بله را ارسال کنید:"
+                if res == AuthErrors.SIGN_UP_NEEDED:
+                    self._pending_auth = None
+                    return "failed", "این شماره هنوز در بله ثبت‌نام نشده است."
+                self._pending_auth = None
+                return "failed", f"خطای ناشناخته تایید کد: {res.name}"
+
+            self._pending_auth = None
+            await self.persist_current_session()
+            await self._client.start(run_in_background=True, signal_handling=False)
+            await asyncio.sleep(1.5)
+            self._connected = True
+            await self.store.add_log("INFO", "userbot", "ورود اولیه با کد تایید با موفقیت انجام و رمزنگاری شد.", self.account_summary)
+            return "authenticated", f"ورود با موفقیت انجام شد! حساب متصل: {self.account_summary}"
+
+    async def submit_2fa_password(self, password: str) -> Tuple[str, str]:
+        async with self._client_lock:
+            if not self._client or not self._pending_auth or not self._pending_auth.needs_password:
+                return "failed", "درخواست رمز دو مرحله‌ای فعالی وجود ندارد."
+
+            try:
+                res = await self._client.validate_password(
+                    password=password.strip(), transaction_hash=self._pending_auth.transaction_hash
+                )
+            except BaleClientError as exc:
+                return "failed", f"خطا در تایید رمز دو مرحله‌ای: {exc}"
+
+            if isinstance(res, AuthErrors):
+                if res == AuthErrors.WRONG_PASSWORD:
+                    return "retry", "رمز دو مرحله‌ای اشتباه است. لطفاً دوباره تلاش کنید:"
+                self._pending_auth = None
+                return "failed", f"خطای تایید رمز: {res.name}"
+
+            self._pending_auth = None
+            await self.persist_current_session()
+            await self._client.start(run_in_background=True, signal_handling=False)
+            await asyncio.sleep(1.5)
+            self._connected = True
+            await self.store.add_log("INFO", "userbot", "ورود با رمز دو مرحله‌ای با موفقیت انجام شد.", self.account_summary)
+            return "authenticated", f"احراز هویت کامل شد! حساب متصل: {self.account_summary}"
+
+    async def clear_session_and_logout(self) -> None:
+        async with self._client_lock:
+            phone_str, _ = await self._resolve_credentials()
+            target_phone = phone_str or self._active_phone
+            if self._client and self.is_authenticated:
+                try:
+                    await self._client.sign_out(delete_session=True)
+                except Exception:
+                    await self._stop_client_locked()
+            else:
+                await self._stop_client_locked()
+            if target_phone:
+                self._session_file_for(target_phone).unlink(missing_ok=True)
+                await self.store.delete_session(target_phone)
+
+    async def _ensure_ready(self) -> Client:
+        if not self.is_authenticated or self._client is None:
+            restored = await self.restore_from_supabase()
+            if not restored:
+                raise UserbotUnavailableError("سشن یوزربات فعال نیست. لطفاً از بخش مدیریت سشن وارد شوید.")
+
+        assert self._client is not None
+        if not self.is_connected:
+            async with self._client_lock:
+                if not self.is_connected:
+                    logger.info("Reconnecting Bale Userbot WebSocket...")
+                    await self._client.start(run_in_background=True, signal_handling=False)
+                    await asyncio.sleep(1.5)
+        return self._client
+
+    async def _run_resilient(self, op_name: str, fn: Callable[[Client], Coroutine[Any, Any, T]]) -> T:
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, 4):
+            try:
+                client = await self._ensure_ready()
+                return await fn(client)
+            except BaleError as exc:
+                last_exc = exc
+                msg_lower = (exc.message or "").lower()
+                if "flood" in msg_lower or "rate" in msg_lower or "too many" in msg_lower:
+                    nums = re.findall(r"\d+", exc.message or "")
+                    wait_sec = min(120, max(15, int(nums[0]) if nums else 30))
+                    logger.warning("Bale FloodWait on %s (%s). Sleeping %ss", op_name, exc.message, wait_sec)
+                    await self.store.add_log("WARNING", "userbot", f"محدودیت نرخ بله در {op_name}", f"انتظار {wait_sec} ثانیه")
+                    await asyncio.sleep(wait_sec)
+                    continue
+                if attempt < 3 and any(k in msg_lower for k in ("timeout", "closed", "network", "internal")):
+                    await asyncio.sleep(2.0 * attempt)
+                    continue
+                raise
+            except (RuntimeError, ConnectionError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                logger.warning("Transient userbot error on %s (attempt %d): %s", op_name, attempt, exc)
+                await asyncio.sleep(2.0 * attempt)
+                continue
+        raise RuntimeError(f"Userbot operation {op_name} failed after retries: {last_exc}")
+
+    async def resolve_channel(self, raw_ref: str, *, auto_join: bool = False) -> ResolvedChannel:
+        ref = normalize_channel_ref(raw_ref)
+        if not ref:
+            raise ValueError("شناسه یا لینک کانال خالی است.")
+
+        async def _op(client: Client) -> ResolvedChannel:
+            if ref.lstrip("-").isdigit():
+                fg: FullGroup = await client.get_full_group(int(ref))
+                return ResolvedChannel(
+                    channel_id=fg.id,
+                    title=fg.title,
+                    username=fg.username or "",
+                    about=fg.about or "",
+                    members_count=fg.members_count,
+                    is_channel=(fg.group_type == GroupType.CHANNEL),
+                )
+
+            if "ble.ir/join/" in ref.lower():
+                fg = await client.get_group_preview(ref)
+                if auto_join and not fg.is_joined:
+                    await client.join_chat(ref)
+                    fg = await client.get_full_group(fg.id)
+                return ResolvedChannel(
+                    channel_id=fg.id,
+                    title=fg.title,
+                    username=fg.username or "",
+                    about=fg.about or "",
+                    members_count=fg.members_count,
+                    is_channel=(fg.group_type == GroupType.CHANNEL),
+                )
+
+            uname = ref.lstrip("@")
+            contact = await client.search_username(uname)
+            if contact.group is None:
+                raise ValueError(f"کانال یا گروهی با نام کاربری @{uname} در بله یافت نشد.")
+            gid = contact.group.id
+            fg = await client.get_full_group(gid)
+            if auto_join and not fg.is_joined:
+                try:
+                    await client.join_public_chat(gid)
+                    fg = await client.get_full_group(gid)
+                except Exception as join_exc:
+                    logger.debug("Optional auto_join skipped for %s: %s", uname, join_exc)
+            return ResolvedChannel(
+                channel_id=fg.id,
+                title=fg.title,
+                username=fg.username or uname,
+                about=fg.about or "",
+                members_count=fg.members_count,
+                is_channel=(fg.group_type == GroupType.CHANNEL),
+            )
+
+        return await self._run_resilient(f"resolve_channel({ref})", _op)
+
+    async def get_channel_info(self, channel_id: int) -> ResolvedChannel:
+        async def _op(client: Client) -> ResolvedChannel:
+            fg = await client.get_full_group(channel_id)
+            return ResolvedChannel(
+                channel_id=fg.id,
+                title=fg.title,
+                username=fg.username or "",
+                about=fg.about or "",
+                members_count=fg.members_count,
+                is_channel=(fg.group_type == GroupType.CHANNEL),
+            )
+
+        return await self._run_resilient(f"get_channel_info({channel_id})", _op)
+
+    async def read_channel_messages(self, channel_id: int, limit: int = 20) -> List[Message]:
+        async def _op(client: Client) -> List[Message]:
+            msgs = await client.load_history(chat_id=channel_id, chat_type=ChatType.CHANNEL, limit=limit)
+            return sorted(msgs, key=lambda m: (m.date, m.message_id))
+
+        return await self._run_resilient(f"read_channel_messages({channel_id})", _op)
+
+    async def list_my_joined_channels(self) -> List[ResolvedChannel]:
+        async def _op(client: Client) -> List[ResolvedChannel]:
+            dialogs = await client.load_dialogs(limit=40)
+            results: List[ResolvedChannel] = []
+            for d in dialogs:
+                if d.peer.type in (ChatType.CHANNEL, ChatType.GROUP):
+                    try:
+                        fg = await client.get_full_group(d.peer.id)
+                        if fg.group_type == GroupType.CHANNEL:
+                            results.append(
+                                ResolvedChannel(
+                                    channel_id=fg.id,
+                                    title=fg.title,
+                                    username=fg.username or "",
+                                    about=fg.about or "",
+                                    members_count=fg.members_count,
+                                    is_channel=True,
+                                )
+                            )
+                    except Exception:
+                        continue
+            return results
+
+        return await self._run_resilient("list_my_joined_channels", _op)
+
+    async def send_text_post(self, channel_id: int, text: str) -> Message:
+        async def _op(client: Client) -> Message:
+            return await client.send_message(text=text, chat_id=channel_id, chat_type=ChatType.CHANNEL)
+
+        return await self._run_resilient(f"send_text_post({channel_id})", _op)
+
+    @staticmethod
+    def _build_photo_thumb(image_path: Path) -> Tuple[Optional[FileInput], int, int]:
+        try:
+            with Image.open(image_path) as img:
+                w, h = img.size
+                rgb = img.convert("RGB")
+                rgb.thumbnail((50, 50), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                rgb.save(buf, format="JPEG", quality=45, optimize=True)
+                raw = buf.getvalue()
+                if len(raw) <= 2048:
+                    return FileInput(raw, name="thumb.jpg", mime_type="image/jpeg"), w, h
+                return None, w, h
+        except Exception:
+            return None, 1000, 1000
+
+    async def repost_media_message(
+        self,
+        source_msg: Message,
+        target_channel_id: int,
+        sanitized_caption: str,
+    ) -> Message:
+        doc = source_msg.document
+        if doc is None:
+            return await self.send_text_post(target_channel_id, sanitized_caption)
+
+        if doc.size and doc.size > self.settings.max_media_bytes:
+            raise ValueError(
+                f"حجم فایل ({doc.size // (1024 * 1024)} MB) بیشتر از حد مجاز ({self.settings.max_media_mb} MB) است."
+            )
+
+        raw_name = doc.name if isinstance(doc.name, str) and doc.name else "media"
+        ext_guess = mimetypes.guess_extension(doc.mime_type or "") or ""
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+        if ext_guess and "." not in safe_name:
+            safe_name += ext_guess
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="bale_media_"))
+        dst_path = tmp_dir / safe_name
+
+        try:
+            async def _download_and_send(client: Client) -> Message:
+                await client.download_file(doc.file_id, doc.access_hash, destination=dst_path)
+                if not dst_path.exists() or dst_path.stat().st_size == 0:
+                    raise RuntimeError("فایل دانلود شده خالی است.")
+
+                file_input = FileInput(dst_path, name=safe_name, mime_type=doc.mime_type)
+                ext = doc.ext
+                mime = (doc.mime_type or "").lower()
+
+                if (ext and ext.photo) or (mime.startswith("image/") and mime != "image/gif"):
+                    thumb, w, h = self._build_photo_thumb(dst_path)
+                    return await client.send_photo(
+                        photo=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=sanitized_caption or None,
+                        cover_thumb=thumb,
+                        cover_width=w,
+                        cover_height=h,
+                    )
+
+                if (ext and ext.gif) or mime == "image/gif":
+                    return await client.send_gif(
+                        gif=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=sanitized_caption or None,
+                        cover_width=(ext.gif.w if ext and ext.gif and ext.gif.w else 640),
+                        cover_height=(ext.gif.h if ext and ext.gif and ext.gif.h else 640),
+                        duration=(ext.gif.duration if ext and ext.gif else None),
+                    )
+
+                if (ext and ext.video) or mime.startswith("video/"):
+                    return await client.send_video(
+                        video=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=sanitized_caption or None,
+                        cover_width=(ext.video.w if ext and ext.video and ext.video.w else 1280),
+                        cover_height=(ext.video.h if ext and ext.video and ext.video.h else 720),
+                        duration=(ext.video.duration if ext and ext.video else None),
+                    )
+
+                if ext and ext.voice:
+                    return await client.send_voice(
+                        voice=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=sanitized_caption or None,
+                        duration=ext.voice.duration,
+                    )
+
+                if (ext and ext.audio) or mime.startswith("audio/"):
+                    return await client.send_audio(
+                        audio=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=sanitized_caption or None,
+                        duration=(ext.audio.duration if ext and ext.audio else None),
+                        album=(ext.audio.album if ext and ext.audio else None),
+                        genre=(ext.audio.genre if ext and ext.audio else None),
+                        track=(ext.audio.track if ext and ext.audio else None),
+                    )
+
+                return await client.send_document(
+                    file=file_input,
+                    chat_id=target_channel_id,
+                    chat_type=ChatType.CHANNEL,
+                    caption=sanitized_caption or None,
+                )
+
+            return await self._run_resilient(f"repost_media({target_channel_id})", _download_and_send)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def send_external_media_or_text(
+        self,
+        target_channel_id: int,
+        text: str,
+        media_url: Optional[str] = None,
+    ) -> Message:
+        if not media_url or not media_url.startswith(("https://", "http://")):
+            return await self.send_text_post(target_channel_id, text)
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="bale_ext_"))
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0), follow_redirects=True) as http:
+                async with http.stream("GET", media_url) as resp:
+                    if resp.status_code >= 400:
+                        return await self.send_text_post(target_channel_id, text)
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if not ctype.startswith(("image/", "application/pdf", "video/")):
+                        return await self.send_text_post(target_channel_id, text)
+
+                    ext = mimetypes.guess_extension(ctype) or ".bin"
+                    dst_path = tmp_dir / f"attachment{ext}"
+                    total = 0
+                    with open(dst_path, "wb") as f:
+                        async for chunk in resp.aiter_bytes(65536):
+                            total += len(chunk)
+                            if total > self.settings.max_media_bytes:
+                                return await self.send_text_post(target_channel_id, text)
+                            f.write(chunk)
+
+            if not dst_path.exists() or dst_path.stat().st_size == 0:
+                return await self.send_text_post(target_channel_id, text)
+
+            async def _send(client: Client) -> Message:
+                fi = FileInput(dst_path, mime_type=ctype)
+                if ctype.startswith("image/") and ctype != "image/gif":
+                    thumb, w, h = self._build_photo_thumb(dst_path)
+                    return await client.send_photo(
+                        photo=fi,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=text,
+                        cover_thumb=thumb,
+                        cover_width=w,
+                        cover_height=h,
+                    )
+                if ctype.startswith("video/"):
+                    return await client.send_video(video=fi, chat_id=target_channel_id, chat_type=ChatType.CHANNEL, caption=text)
+                return await client.send_document(file=fi, chat_id=target_channel_id, chat_type=ChatType.CHANNEL, caption=text)
+
+            return await self._run_resilient(f"send_external_media({target_channel_id})", _send)
+        except Exception as exc:
+            logger.debug("External media attachment skipped (%s), sending text post.", exc)
+            return await self.send_text_post(target_channel_id, text)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ==============================================================================
+# 7. Pipeline Orchestrator (Pipelines 1, 2, 3 & Paced Publish Queue)
+# ==============================================================================
+class PipelineOrchestrator:
+    def __init__(
+        self,
+        settings: Settings,
+        store: SupabaseStore,
+        ai: AIEngine,
+        userbot: BaleUserbotManager,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.ai = ai
+        self.userbot = userbot
+
+        self._lock_f1 = asyncio.Lock()
+        self._lock_f2 = asyncio.Lock()
+        self._lock_f3 = asyncio.Lock()
+        self._lock_queue = asyncio.Lock()
+
+    def is_running(self, feature_num: int) -> bool:
+        if feature_num == 1:
+            return self._lock_f1.locked()
+        if feature_num == 2:
+            return self._lock_f2.locked()
+        if feature_num == 3:
+            return self._lock_f3.locked()
+        return False
+
+    @staticmethod
+    def _extract_message_text(msg: Any) -> str:
+        if getattr(msg, "text", None):
+            return msg.text.strip()
+        doc = getattr(msg, "document", None)
+        if doc and getattr(doc, "caption", None) and getattr(doc.caption, "content", None):
+            return str(doc.caption.content).strip()
+        return ""
+
+    async def _ensure_target_channel_id(self, settings_row: Dict[str, Any]) -> int:
+        cid = settings_row.get("target_channel_id")
+        if cid:
+            return int(cid)
+        ref = (settings_row.get("target_channel_ref") or "").strip()
+        if not ref:
+            raise ValueError("کانال هدف هنوز تنظیم نشده است.")
+        resolved = await self.userbot.resolve_channel(ref, auto_join=False)
+        await self.store.update_settings(target_channel_id=resolved.channel_id, target_channel_title=resolved.title)
+        return resolved.channel_id
+
+    async def _schedule_posts_with_spacing(
+        self,
+        pipeline: str,
+        target_channel_id: int,
+        posts: List[Dict[str, str]],
+        notes: str = "",
+    ) -> int:
+        now = datetime.now(timezone.utc)
+        latest = await self.store.get_latest_pending_schedule()
+        if latest and latest > now:
+            next_slot = latest + timedelta(seconds=self.settings.post_spacing_seconds)
+        else:
+            next_slot = now
+
+        enqueued = 0
+        for post in posts:
+            body = (post.get("body") or "").strip()
+            if not body:
+                continue
+            title = (post.get("title") or "").strip()
+            full_text = f"{title}\n\n{body}" if title and not body.startswith(title) else body
+            media_url = (post.get("supplementary_media_url") or "").strip() or None
+            await self.store.enqueue_publish_item(
+                pipeline=pipeline,
+                target_channel_id=target_channel_id,
+                text_content=full_text,
+                scheduled_for=next_slot,
+                media_url=media_url,
+                media_type="media_url" if media_url else "text",
+                source_notes=post.get("reference_note") or notes,
+            )
+            next_slot = next_slot + timedelta(seconds=self.settings.post_spacing_seconds)
+            enqueued += 1
+        return enqueued
+
+    async def run_feature_1(self, *, manual: bool = False) -> str:
+        if self._lock_f1.locked():
+            return "ویژگی ۱ هم‌اکنون در حال اجرا است."
+
+        async with self._lock_f1:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            try:
+                cfg = await self.store.get_settings()
+                if not manual and not cfg.get("feature1_enabled"):
+                    return "ویژگی ۱ غیرفعال است."
+
+                target_id = await self._ensure_target_channel_id(cfg)
+                channels = await self.store.list_channels("inspiration", active_only=True)
+                if not channels:
+                    msg = "هیچ کانالی در لیست «کانال‌های الهام» ثبت نشده است."
+                    await self.store.update_settings(last_run_f1=now_iso, last_status_f1=msg)
+                    return msg
+
+                snippets: List[str] = []
+                to_mark: List[tuple[int, int, int, str]] = []
+
+                for ch in channels:
+                    try:
+                        cid = ch.get("channel_id")
+                        if not cid:
+                            resolved = await self.userbot.resolve_channel(ch["channel_ref"], auto_join=True)
+                            cid = resolved.channel_id
+                            await self.store.add_channel(
+                                "inspiration",
+                                ch["channel_ref"],
+                                channel_id=cid,
+                                channel_username=resolved.username,
+                                channel_title=resolved.title,
+                            )
+                        cid = int(cid)
+                        processed_ids = await self.store.get_processed_message_ids("feature1", cid)
+                        msgs = await self.userbot.read_channel_messages(cid, limit=30)
+                        for m in msgs:
+                            if m.message_id in processed_ids:
+                                continue
+                            txt = self._extract_message_text(m)
+                            if len(txt) >= 15:
+                                snippets.append(f"[{ch.get('channel_title') or ch['channel_ref']}]: {txt[:1000]}")
+                                to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
+                    except Exception as ch_exc:
+                        await self.store.add_log("WARNING", "feature1", f"خطا در خواندن کانال الهام {ch['channel_ref']}", str(ch_exc))
+
+                if not snippets:
+                    msg = "پست جدیدی در کانال‌های الهام برای تحلیل یافت نشد."
+                    await self.store.update_settings(last_run_f1=now_iso, last_status_f1=msg)
+                    return msg
+
+                generated = await self.ai.generate_original_posts_from_inspiration(
+                    inspiration_snippets=snippets,
+                    channel_title=cfg.get("target_channel_title") or "",
+                    channel_tag=normalize_channel_tag(cfg.get("my_channel_tag") or ""),
+                    detected_niche=cfg.get("detected_niche") or "",
+                    post_count=3,
+                )
+
+                enqueued = await self._schedule_posts_with_spacing(
+                    pipeline="feature1",
+                    target_channel_id=target_id,
+                    posts=generated,
+                    notes=f"تولید از {len(snippets)} پست الهام",
+                )
+
+                for cid, mid, mdate, chash in to_mark:
+                    await self.store.mark_post_processed("feature1", cid, mid, mdate, chash)
+
+                status = f"موفق: {len(snippets)} پست بررسی شد و {enqueued} پست اورجینال در صف انتشار (هر ۲۰ دقیقه) قرار گرفت."
+                await self.store.update_settings(last_run_f1=now_iso, last_status_f1=status)
+                await self.store.add_log("INFO", "feature1", status)
+                return status
+
+            except UserbotUnavailableError as exc:
+                status = f"متوقف شد: {exc}"
+                await self.store.update_settings(last_run_f1=now_iso, last_status_f1=status)
+                return status
+            except Exception as exc:
+                status = f"خطا در اجرای ویژگی ۱: {exc}"
+                logger.exception("Feature 1 failed")
+                await self.store.update_settings(last_run_f1=now_iso, last_status_f1=status[:500])
+                await self.store.add_log("ERROR", "feature1", "خطا در پایپ‌لاین الهام و تولید محتوا", str(exc))
+                return status
+
+    async def run_feature_2(self, *, manual: bool = False) -> str:
+        if self._lock_f2.locked():
+            return "ویژگی ۲ هم‌اکنون در حال اجرا است."
+
+        async with self._lock_f2:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            try:
+                cfg = await self.store.get_settings()
+                if not manual and not cfg.get("feature2_enabled"):
+                    return "ویژگی ۲ غیرفعال است."
+
+                target_id = await self._ensure_target_channel_id(cfg)
+                my_tag = normalize_channel_tag(cfg.get("my_channel_tag") or "")
+                custom_sentence = cfg.get("custom_sentence") or ""
+
+                channels = await self.store.list_channels("copy_source", active_only=True)
+                if not channels:
+                    msg = "هیچ کانالی در لیست «کانال‌های کپی» ثبت نشده است."
+                    await self.store.update_settings(last_run_f2=now_iso, last_status_f2=msg)
+                    return msg
+
+                published_count = 0
+                sentence_applied_count = 0
+
+                for ch in channels:
+                    try:
+                        cid = ch.get("channel_id")
+                        if not cid:
+                            resolved = await self.userbot.resolve_channel(ch["channel_ref"], auto_join=True)
+                            cid = resolved.channel_id
+                            await self.store.add_channel(
+                                "copy_source",
+                                ch["channel_ref"],
+                                channel_id=cid,
+                                channel_username=resolved.username,
+                                channel_title=resolved.title,
+                            )
+                        cid = int(cid)
+                        processed_ids = await self.store.get_processed_message_ids("feature2", cid)
+                        msgs = await self.userbot.read_channel_messages(cid, limit=10)
+                        source_unames = [ch.get("channel_username") or "", ch.get("channel_ref") or ""]
+
+                        for m in msgs:
+                            if m.message_id in processed_ids:
+                                continue
+
+                            raw_text = self._extract_message_text(m)
+                            has_media = m.document is not None
+                            if not raw_text and not has_media:
+                                await self.store.mark_post_processed("feature2", cid, m.message_id, m.date)
+                                continue
+
+                            sanitized = sanitize_and_rebrand_text(
+                                raw_text, my_channel_tag=my_tag, extra_source_usernames=source_unames
+                            )
+
+                            new_counter = await self.store.increment_copy_counter()
+                            final_text, applied = apply_one_in_ten_sentence(
+                                sanitized, post_number=new_counter, custom_sentence=custom_sentence
+                            )
+                            if applied:
+                                sentence_applied_count += 1
+
+                            if has_media:
+                                await self.userbot.repost_media_message(m, target_id, final_text)
+                            else:
+                                await self.userbot.send_text_post(target_id, final_text)
+
+                            await self.store.mark_post_processed(
+                                "feature2", cid, m.message_id, m.date, compute_content_hash(final_text)
+                            )
+                            published_count += 1
+
+                            delay = random.uniform(120.0, 180.0)
+                            logger.info("Feature 2 anti-spam pacing sleep: %.1fs", delay)
+                            await asyncio.sleep(delay)
+
+                    except Exception as ch_exc:
+                        await self.store.add_log("ERROR", "feature2", f"خطا در کپی از کانال {ch['channel_ref']}", str(ch_exc))
+
+                status = (
+                    f"موفق: {published_count} پست کپی و پاک‌سازی شد "
+                    f"(جمله اختصاصی در {sentence_applied_count} مورد درج شد)."
+                )
+                await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status)
+                await self.store.add_log("INFO", "feature2", status)
+                return status
+
+            except UserbotUnavailableError as exc:
+                status = f"متوقف شد: {exc}"
+                await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status)
+                return status
+            except Exception as exc:
+                status = f"خطا در اجرای ویژگی ۲: {exc}"
+                logger.exception("Feature 2 failed")
+                await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status[:500])
+                await self.store.add_log("ERROR", "feature2", "خطا در پایپ‌لاین کپی هوشمند", str(exc))
+                return status
+
+    async def run_feature_3(self, *, manual: bool = False) -> str:
+        if self._lock_f3.locked():
+            return "ویژگی ۳ هم‌اکنون در حال اجرا است."
+
+        async with self._lock_f3:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            try:
+                cfg = await self.store.get_settings()
+                if not manual and not cfg.get("feature3_enabled"):
+                    return "ویژگی ۳ غیرفعال است."
+
+                target_id = await self._ensure_target_channel_id(cfg)
+                info = await self.userbot.get_channel_info(target_id)
+                target_msgs = await self.userbot.read_channel_messages(target_id, limit=20)
+                sample_texts = [t for t in (self._extract_message_text(m) for m in target_msgs) if t]
+
+                niche_data = await self.ai.infer_channel_niche(
+                    channel_title=info.title, channel_about=info.about, recent_posts=sample_texts
+                )
+                niche_title = str(niche_data.get("niche_title") or cfg.get("detected_niche") or info.title).strip()
+                keywords = [str(k) for k in (niche_data.get("search_keywords") or [niche_title]) if k]
+                await self.store.update_settings(detected_niche=niche_title, target_channel_title=info.title)
+
+                candidates = await self.ai.discover_competitor_candidates_via_web(
+                    niche_title=niche_title,
+                    keywords=keywords,
+                    exclude_username=info.username or cfg.get("my_channel_tag") or "",
+                )
+
+                verified_new = 0
+                for cand in candidates:
+                    try:
+                        resolved = await self.userbot.resolve_channel(cand, auto_join=False)
+                        if resolved.channel_id == target_id or not resolved.is_channel:
+                            continue
+                        await self.store.add_channel(
+                            "competitor",
+                            f"@{resolved.username}" if resolved.username else str(resolved.channel_id),
+                            channel_id=resolved.channel_id,
+                            channel_username=resolved.username,
+                            channel_title=resolved.title,
+                            notes=f"اعضا: {resolved.members_count} | نیش: {niche_title}",
+                        )
+                        verified_new += 1
+                    except Exception:
+                        continue
+
+                competitors = await self.store.list_channels("competitor", active_only=True)
+                comp_snippets: List[str] = []
+                to_mark: List[tuple[int, int, int, str]] = []
+
+                for comp in competitors[:6]:
+                    try:
+                        cid = comp.get("channel_id")
+                        if not cid:
+                            resolved = await self.userbot.resolve_channel(comp["channel_ref"], auto_join=False)
+                            cid = resolved.channel_id
+                        cid = int(cid)
+                        processed_ids = await self.store.get_processed_message_ids("feature3", cid)
+                        msgs = await self.userbot.read_channel_messages(cid, limit=15)
+                        for m in msgs:
+                            if m.message_id in processed_ids:
+                                continue
+                            txt = self._extract_message_text(m)
+                            if len(txt) >= 15:
+                                comp_snippets.append(f"[{comp.get('channel_title') or comp['channel_ref']}]: {txt[:800]}")
+                                to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
+                    except Exception as exc:
+                        logger.debug("Skipping unreadable competitor %s: %s", comp["channel_ref"], exc)
+
+                enqueued = 0
+                if comp_snippets:
+                    comp_result = await self.ai.generate_competitive_posts(
+                        niche_title=niche_title,
+                        competitor_posts=comp_snippets,
+                        channel_title=info.title,
+                        channel_tag=normalize_channel_tag(cfg.get("my_channel_tag") or info.username),
+                        post_count=2,
+                    )
+                    posts = comp_result.get("posts") or []
+                    enqueued = await self._schedule_posts_with_spacing(
+                        pipeline="feature3",
+                        target_channel_id=target_id,
+                        posts=posts,
+                        notes=str(comp_result.get("trend_analysis") or "")[:300],
+                    )
+                    for cid, mid, mdate, chash in to_mark:
+                        await self.store.mark_post_processed("feature3", cid, mid, mdate, chash)
+
+                status = (
+                    f"موفق: حوزه «{niche_title}» تشخیص داده شد؛ {verified_new} رقیب جدید تایید و "
+                    f"{enqueued} پست رقابتی در صف انتشار قرار گرفت."
+                )
+                await self.store.update_settings(last_run_f3=now_iso, last_status_f3=status)
+                await self.store.add_log("INFO", "feature3", status)
+                return status
+
+            except UserbotUnavailableError as exc:
+                status = f"متوقف شد: {exc}"
+                await self.store.update_settings(last_run_f3=now_iso, last_status_f3=status)
+                return status
+            except Exception as exc:
+                status = f"خطا در اجرای ویژگی ۳: {exc}"
+                logger.exception("Feature 3 failed")
+                await self.store.update_settings(last_run_f3=now_iso, last_status_f3=status[:500])
+                await self.store.add_log("ERROR", "feature3", "خطا در پایپ‌لاین تحلیل رقبا", str(exc))
+                return status
+
+    async def process_due_queue_once(self) -> int:
+        if self._lock_queue.locked() or not self.userbot.is_authenticated:
+            return 0
+
+        async with self._lock_queue:
+            due_items = await self.store.get_due_queue_items(limit=3)
+            published = 0
+            for item in due_items:
+                item_id = item["id"]
+                attempts = int(item.get("attempts") or 0) + 1
+                try:
+                    await self.store.update_queue_item(item_id, status="publishing", attempts=attempts)
+                    await self.userbot.send_external_media_or_text(
+                        target_channel_id=int(item["target_channel_id"]),
+                        text=item["text_content"],
+                        media_url=item.get("media_url"),
+                    )
+                    await self.store.update_queue_item(
+                        item_id,
+                        status="published",
+                        published_at=datetime.now(timezone.utc).isoformat(),
+                        error_message="",
+                    )
+                    published += 1
+                    await asyncio.sleep(2.0)
+                except Exception as exc:
+                    err_str = str(exc)[:500]
+                    logger.warning("Queue item %s attempt %d failed: %s", item_id, attempts, err_str)
+                    if attempts >= 3:
+                        await self.store.update_queue_item(item_id, status="failed", error_message=err_str)
+                        await self.store.add_log("ERROR", "publish_queue", "انتشار پست صف ناموفق بود", err_str)
+                    else:
+                        retry_at = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+                        await self.store.update_queue_item(
+                            item_id, status="pending", scheduled_for=retry_at, error_message=err_str
+                        )
+            return published
+
+
+# ==============================================================================
+# 8. Asynchronous Scheduler
+# ==============================================================================
+class AutomationScheduler:
+    def __init__(
+        self,
+        settings: Settings,
+        store: SupabaseStore,
+        userbot: BaleUserbotManager,
+        orchestrator: PipelineOrchestrator,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.userbot = userbot
+        self.orchestrator = orchestrator
+        self._stop_event = asyncio.Event()
+        self._tasks: set[asyncio.Task] = set()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    @staticmethod
+    def _is_due(last_run_iso: Optional[str], interval_minutes: int) -> bool:
+        if not last_run_iso:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(last_run_iso.replace("Z", "+00:00"))
+            return datetime.now(timezone.utc) >= last_dt + timedelta(minutes=interval_minutes)
+        except Exception:
+            return True
+
+    async def run_forever(self) -> None:
+        logger.info("AutomationScheduler started.")
+        tick = 0
+        while not self._stop_event.is_set():
+            try:
+                if self.userbot.is_authenticated:
+                    await self.orchestrator.process_due_queue_once()
+
+                    if tick % 3 == 0:
+                        cfg = await self.store.get_settings()
+                        if cfg.get("target_channel_ref"):
+                            if cfg.get("feature1_enabled") and not self.orchestrator.is_running(1):
+                                if self._is_due(cfg.get("last_run_f1"), self.settings.feature1_interval_minutes):
+                                    self._spawn(self.orchestrator.run_feature_1(manual=False))
+
+                            if cfg.get("feature2_enabled") and not self.orchestrator.is_running(2):
+                                if self._is_due(cfg.get("last_run_f2"), self.settings.feature2_interval_minutes):
+                                    self._spawn(self.orchestrator.run_feature_2(manual=False))
+
+                            if cfg.get("feature3_enabled") and not self.orchestrator.is_running(3):
+                                if self._is_due(cfg.get("last_run_f3"), self.settings.feature3_interval_minutes):
+                                    self._spawn(self.orchestrator.run_feature_3(manual=False))
+                tick += 1
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.exception("Scheduler loop iteration failed: %s", exc)
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                continue
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        logger.info("AutomationScheduler stopped.")
+
+
+# ==============================================================================
+# 9. Official Bale Control UI Bot (Engine A - 100% Persian Dashboard & In-Bot Reg)
+# ==============================================================================
+class BaleControlBot:
+    def __init__(
+        self,
+        settings: Settings,
+        store: SupabaseStore,
+        userbot: BaleUserbotManager,
+        orchestrator: PipelineOrchestrator,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.userbot = userbot
+        self.orchestrator = orchestrator
+
+        self.api_base = f"https://tapi.bale.ai/bot{settings.bale_bot_token}"
+        self._client: Optional[httpx.AsyncClient] = None
+        self._stop_event = asyncio.Event()
+        self._offset = 0
+        self._tasks: set[asyncio.Task] = set()
+
+        self._input_state: Optional[str] = None
+        self._auth_phone_buffer: Optional[str] = None
+        self._reg_owner_id: Optional[int] = None
+        self._reg_admin_id: Optional[int] = None
+        self._reg_phone: Optional[str] = None
+
+    async def sync_env_seed(self) -> None:
+        cfg = await self.store.get_settings()
+        if cfg.get("registration_completed"):
+            return
+
+        updates: Dict[str, Any] = {}
+        if self.settings.env_admin_user_id and not cfg.get("admin_user_id"):
+            updates["admin_user_id"] = self.settings.env_admin_user_id
+        if self.settings.env_bale_phone_number and not cfg.get("bale_phone_number"):
+            updates["bale_phone_number"] = self.settings.env_bale_phone_number
+        if self.settings.env_session_secret_password and not cfg.get("secret_password_hash"):
+            updates["secret_password_hash"] = SessionVault.hash_password(self.settings.env_session_secret_password)
+            updates["vault_sealed_password"] = SessionVault.seal_password_for_recovery(
+                self.settings.env_session_secret_password,
+                self.settings.bale_bot_token,
+            )
+
+        eff_admin = updates.get("admin_user_id") or cfg.get("admin_user_id")
+        eff_phone = updates.get("bale_phone_number") or cfg.get("bale_phone_number")
+        eff_hash = updates.get("secret_password_hash") or cfg.get("secret_password_hash")
+        if eff_admin and eff_phone and eff_hash:
+            updates["registration_completed"] = True
+
+        if updates:
+            await self.store.update_settings(**updates)
+
+    def _effective_credentials(self, cfg: Dict[str, Any]) -> tuple[Optional[int], str, str, bool]:
+        admin_id_raw = cfg.get("admin_user_id") or self.settings.env_admin_user_id
+        admin_id = int(admin_id_raw) if admin_id_raw else None
+        phone = (cfg.get("bale_phone_number") or self.settings.env_bale_phone_number or "").strip()
+        pw_hash = (cfg.get("secret_password_hash") or "").strip()
+        reg_done = bool(cfg.get("registration_completed")) or bool(
+            admin_id and phone and (pw_hash or self.settings.env_session_secret_password)
+        )
+        return admin_id, phone, pw_hash, reg_done
+
+    async def start_http(self) -> None:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(40.0, connect=10.0))
+
+    async def close(self) -> None:
+        self._stop_event.set()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+        await self.start_http()
+        assert self._client is not None
+        url = f"{self.api_base}/{method}"
+        for attempt in range(1, 4):
+            try:
+                resp = await self._client.post(url, json=payload or {})
+                data = resp.json()
+                if not data.get("ok"):
+                    logger.debug("Bale Bot API %s warning: %s", method, data.get("description", resp.text))
+                    return None
+                return data.get("result")
+            except Exception as exc:
+                if attempt < 3:
+                    await asyncio.sleep(1.0 * attempt)
+                    continue
+                logger.warning("Bale Bot API %s failed: %s", method, exc)
+                return None
+
+    async def send_text(self, chat_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> None:
+        chunks = chunk_message(text, max_length=3900)
+        for idx, part in enumerate(chunks):
+            payload: Dict[str, Any] = {"chat_id": chat_id, "text": part}
+            if reply_markup and idx == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
+            await self._api("sendMessage", payload)
+
+    async def edit_or_send(
+        self,
+        chat_id: int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if message_id and len(text) <= 3900:
+            payload: Dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text}
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            if await self._api("editMessageText", payload) is not None:
+                return
+        await self.send_text(chat_id, text, reply_markup=reply_markup)
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        await self._api(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_id, "text": text[:190], "show_alert": False},
+        )
+
+    @staticmethod
+    def _kb(rows: List[List[tuple[str, str]]]) -> Dict[str, Any]:
+        return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
+
+    @staticmethod
+    def _fmt_dt(iso_str: Optional[str]) -> str:
+        if not iso_str:
+            return "—"
+        try:
+            return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            return str(iso_str)
+
+    async def _render_dashboard(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        cfg = await self.store.get_settings()
+        pending_q = await self.store.count_pending_queue()
+        insp_count = len(await self.store.list_channels("inspiration", active_only=True))
+        copy_count = len(await self.store.list_channels("copy_source", active_only=True))
+        comp_count = len(await self.store.list_channels("competitor", active_only=True))
+
+        ub_status = "🟢 متصل و آماده" if self.userbot.is_connected else (
+            "🟡 احراز شده (در حال اتصال مجدد)" if self.userbot.is_authenticated else "🔴 متصل نیست (نیاز به ورود/قفل‌گشایی)"
+        )
+        f1_icon = "✅ روشن" if cfg.get("feature1_enabled") else "⛔ خاموش"
+        f2_icon = "✅ روشن" if cfg.get("feature2_enabled") else "⛔ خاموش"
+        f3_icon = "✅ روشن" if cfg.get("feature3_enabled") else "⛔ خاموش"
+
+        copy_counter = int(cfg.get("copy_counter") or 0)
+        rem_to_10 = 10 - (copy_counter % 10) if copy_counter % 10 != 0 or copy_counter == 0 else 10
+
+        text = (
+            "🎛 داشبورد مدیریت هوشمند کانال بله\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 وضعیت یوزربات: {ub_status}\n"
+            f"📱 حساب متصل: {self.userbot.account_summary}\n"
+            f"📢 کانال هدف: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
+            f"🆔 آیدی جایگزین: {cfg.get('my_channel_tag') or 'تنظیم نشده'}\n"
+            f"🎯 نیش تشخیص‌داده‌شده: {cfg.get('detected_niche') or 'هنوز تحلیل نشده'}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"💡 ویژگی ۱ (الهام و تولید ۳ ساعته): {f1_icon} | کانال‌ها: {insp_count}\n"
+            f"📋 ویژگی ۲ (کپی هوشمند ۱ ساعته): {f2_icon} | کانال‌ها: {copy_count}\n"
+            f"🕵️ ویژگی ۳ (تحلیل رقبا): {f3_icon} | رقبا: {comp_count}\n"
+            f"⏳ صف انتشار زمان‌بندی‌شده: {pending_q} پست\n"
+            f"🔢 شمارنده جمله اختصاصی (۱ در ۱۰): {copy_counter} (تا درج بعدی: {rem_to_10} پست)"
+        )
+
+        kb = self._kb([
+            [("📢 تنظیمات کانال هدف و امضا", "menu:target"), ("🎛 مدیریت ویژگی‌ها و اجرا", "menu:features")],
+            [("💡 کانال‌های الهام (ویژگی ۱)", "menu:ch_insp"), ("📋 کانال‌های کپی (ویژگی ۲)", "menu:ch_copy")],
+            [("🕵️ رقبا و تشخیص نیش (ویژگی ۳)", "menu:ch_comp"), ("🔐 مدیریت سشن یوزربات", "menu:session")],
+            [("🛡 تنظیمات ثبت‌نام و امنیت", "menu:auth_settings"), ("📜 گزارش خطاها و فعالیت‌ها", "menu:logs")],
+            [("🔄 بروزرسانی داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_registration_step1(
+        self,
+        chat_id: int,
+        detected_user_id: int,
+        message_id: Optional[int] = None,
+    ) -> None:
+        self._reg_owner_id = detected_user_id
+        self._reg_admin_id = None
+        self._reg_phone = None
+        self._input_state = "reg_admin_id"
+        text = (
+            "📝 ثبت‌نام اولیه و راه‌اندازی پنل مدیریت\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "مرحله ۱ از ۳ — شناسه عددی مدیر (`ADMIN_USER_ID`):\n\n"
+            f"شناسه عددی حساب فعلی شما در بله: `{detected_user_id}`\n"
+            "برای تایید همین شناسه دکمه زیر را بزنید، یا شناسه عددی مدیر مورد نظر را تایپ و ارسال کنید:"
+        )
+        kb = self._kb([[(f"✅ استفاده از شناسه فعلی من ({detected_user_id})", f"reg:use_id:{detected_user_id}")]])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_auth_settings_menu(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        cfg = await self.store.get_settings()
+        admin_id, phone, pw_hash, _ = self._effective_credentials(cfg)
+        pw_status = "✅ تنظیم شده (PBKDF2 + AES-256)" if (pw_hash or self.settings.env_session_secret_password) else "❌ تنظیم نشده"
+        text = (
+            "🛡 تنظیمات ثبت‌نام و امنیت سیستم\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• شناسه مدیر مجاز (ADMIN_USER_ID): `{admin_id or 'تنظیم نشده'}`\n"
+            f"• شماره حساب شخصی بله (BALE_PHONE_NUMBER): `{phone or 'تنظیم نشده'}`\n"
+            f"• رمز امنیتی سشن (SESSION_SECRET_PASSWORD): {pw_status}\n\n"
+            "⚠️ نکته: تغییر شماره موبایل، سشن قبلی را پاک می‌کند تا با شماره جدید وارد شوید؛ "
+            "اما تغییر رمز امنیتی به‌صورت خودکار سشن ذخیره‌شده را با رمز جدید بازرمزنگاری می‌کند."
+        )
+        kb = self._kb([
+            [("🆔 تغییر شناسه مدیر (ADMIN_USER_ID)", "ask:edit_admin_id")],
+            [("📱 تغییر شماره حساب بله (BALE_PHONE_NUMBER)", "ask:edit_bale_phone")],
+            [("🔑 تغییر رمز امنیتی (SESSION_SECRET_PASSWORD)", "ask:edit_secret_password")],
+            [("🔙 بازگشت به داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_unlock_prompt(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        self._input_state = "unlock_phone"
+        self._auth_phone_buffer = None
+        text = (
+            "🔒 پنل مدیریت قفل است.\n\n"
+            "برای ورود به پنل و بازگشایی سشن رمزنگاری‌شده، لطفاً ابتدا **شماره موبایل حساب بله** خود را "
+            "(مثلاً `09123456789` یا `989123456789`) ارسال کنید:"
+        )
+        await self.edit_or_send(chat_id, message_id, text)
+
+    async def _render_target_menu(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        cfg = await self.store.get_settings()
+        text = (
+            "📢 تنظیمات کانال هدف و برندینگ\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• کانال هدف فعلی: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
+            f"• عنوان شناسایی‌شده: {cfg.get('target_channel_title') or '—'}\n"
+            f"• آیدی کانال شما (برای جایگزینی در پست‌ها): {cfg.get('my_channel_tag') or 'تنظیم نشده'}\n"
+            f"• جمله اختصاصی (هر ۱۰ پست کپی یک‌بار):\n{cfg.get('custom_sentence') or 'تنظیم نشده'}\n"
+        )
+        kb = self._kb([
+            [("✏️ تنظیم/تغییر کانال هدف", "ask:target_channel")],
+            [("🆔 تنظیم آیدی کانال شما (@id)", "ask:my_tag")],
+            [("📝 تنظیم جمله اختصاصی (۱ در ۱۰)", "ask:custom_sentence")],
+            [("🔙 بازگشت به داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_channels_menu(
+        self,
+        chat_id: int,
+        feature_type: str,
+        message_id: Optional[int] = None,
+    ) -> None:
+        titles = {
+            "inspiration": ("💡 مدیریت کانال‌های الهام (ویژگی ۱)", "ch_insp"),
+            "copy_source": ("📋 مدیریت کانال‌های کپی (ویژگی ۲)", "ch_copy"),
+            "competitor": ("🕵️ مدیریت کانال‌های رقیب (ویژگی ۳)", "ch_comp"),
+        }
+        heading, _ = titles[feature_type]
+        channels = await self.store.list_channels(feature_type, active_only=True)
+        cfg = await self.store.get_settings()
+
+        lines = [heading, "━━━━━━━━━━━━━━━━━━━━"]
+        if feature_type == "competitor":
+            lines.append(f"🎯 موضوع (نیش) تشخیص‌داده‌شده: {cfg.get('detected_niche') or 'هنوز تحلیل نشده'}")
+            lines.append("")
+
+        if not channels:
+            lines.append("هیچ کانالی در این فهرست ثبت نشده است.")
+        else:
+            for idx, ch in enumerate(channels, start=1):
+                title = ch.get("channel_title") or ch["channel_ref"]
+                lines.append(f"{idx}. {title} ({ch['channel_ref']})")
+
+        rows: List[List[tuple[str, str]]] = [[("➕ افزودن کانال جدید", f"ask:add_{feature_type}")]]
+        if feature_type == "competitor":
+            rows.append([("🔍 کشف خودکار نیش و رقبا اکنون", "run:3")])
+
+        for ch in channels[:12]:
+            label = ch.get("channel_title") or ch["channel_ref"]
+            rows.append([(f"❌ حذف {label[:22]}", f"delch:{feature_type}:{ch['id']}")])
+
+        rows.append([("🔙 بازگشت به داشبورد", "menu:home")])
+        await self.edit_or_send(chat_id, message_id, "\n".join(lines), reply_markup=self._kb(rows))
+
+    async def _render_features_menu(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        cfg = await self.store.get_settings()
+        f1 = "✅ روشن" if cfg.get("feature1_enabled") else "⛔ خاموش"
+        f2 = "✅ روشن" if cfg.get("feature2_enabled") else "⛔ خاموش"
+        f3 = "✅ روشن" if cfg.get("feature3_enabled") else "⛔ خاموش"
+
+        text = (
+            "🎛 مدیریت وضعیت و اجرای پایپ‌لاین‌ها\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"1️⃣ ویژگی ۱ (الهام و تولید محتوای هوشمند - هر ۳ ساعت): {f1}\n"
+            f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f1'))}\n"
+            f"   نتیجه: {cfg.get('last_status_f1') or '—'}\n\n"
+            f"2️⃣ ویژگی ۲ (کپی با رسانه و پاک‌سازی آیدی - هر ۱ ساعت): {f2}\n"
+            f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f2'))}\n"
+            f"   نتیجه: {cfg.get('last_status_f2') or '—'}\n\n"
+            f"3️⃣ ویژگی ۳ (تحلیل رقبا و محتوای رقابتی): {f3}\n"
+            f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f3'))}\n"
+            f"   نتیجه: {cfg.get('last_status_f3') or '—'}"
+        )
+
+        kb = self._kb([
+            [("🔁 تغییر وضعیت ویژگی ۱", "toggle:1"), ("▶️ اجرای فوری ویژگی ۱", "run:1")],
+            [("🔁 تغییر وضعیت ویژگی ۲", "toggle:2"), ("▶️ اجرای فوری ویژگی ۲", "run:2")],
+            [("🔁 تغییر وضعیت ویژگی ۳", "toggle:3"), ("▶️ اجرای فوری ویژگی ۳", "run:3")],
+            [("🔙 بازگشت به داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_session_menu(self, chat_id: int, message_id: Optional[int] = None) -> None:
+        cfg = await self.store.get_settings()
+        _, phone, _, _ = self._effective_credentials(cfg)
+        sess_row = await self.store.get_session(phone) if phone else None
+        has_saved = bool(sess_row and sess_row.get("encrypted_session"))
+        text = (
+            "🔐 مدیریت سشن حساب شخصی بله (Userbot)\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• شماره پیکربندی‌شده: {phone or 'تنظیم نشده'}\n"
+            f"• سشن رمزنگاری‌شده در Supabase: {'✅ موجود' if has_saved else '❌ موجود نیست'}\n"
+            f"• وضعیت احراز هویت: {'✅ احراز شده' if self.userbot.is_authenticated else '❌ احراز نشده'}\n"
+            f"• وضعیت اتصال لحظه‌ای WebSocket: {'🟢 آنلاین' if self.userbot.is_connected else '🔴 آفلاین'}\n"
+            f"• حساب: {self.userbot.account_summary}"
+        )
+        kb = self._kb([
+            [("🩺 بررسی سلامت اتصال", "sess:check")],
+            [("📲 ورود اولیه / مجدد با کد تایید (OTP)", "sess:otp")],
+            [("🔑 قفل‌گشایی و اتصال سشن ذخیره‌شده", "sess:unlock")],
+            [("🚪 خروج و حذف سشن", "sess:logout"), ("🔒 قفل پنل ربات", "sess:lock_bot")],
+            [("🔙 بازگشت به داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
+    async def _render_logs_menu(
+        self,
+        chat_id: int,
+        errors_only: bool = False,
+        message_id: Optional[int] = None,
+    ) -> None:
+        logs = await self.store.get_recent_logs(limit=12, errors_only=errors_only)
+        title = "🚨 گزارش خطاهای اخیر" if errors_only else "📜 گزارش فعالیت‌ها و خطاهای اخیر"
+        lines = [title, "━━━━━━━━━━━━━━━━━━━━"]
+        if not logs:
+            lines.append("موردی ثبت نشده است.")
+        else:
+            for item in logs:
+                icon = "🔴" if item["level"] == "ERROR" else ("🟡" if item["level"] == "WARNING" else "🟢")
+                ts = self._fmt_dt(item.get("created_at"))
+                lines.append(f"{icon} [{item['component']}] {ts}")
+                lines.append(f"   {item['message']}")
+                if item.get("details"):
+                    lines.append(f"   جزئیات: {item['details'][:180]}")
+
+        kb = self._kb([
+            [("📜 همه گزارش‌ها", "logs:all"), ("🚨 فقط خطاها", "logs:errors")],
+            [("🔙 بازگشت به داشبورد", "menu:home")],
+        ])
+        await self.edit_or_send(chat_id, message_id, "\n".join(lines), reply_markup=kb)
+
+    async def _is_unlocked(self) -> bool:
+        cfg = await self.store.get_settings()
+        return bool(cfg.get("bot_unlocked"))
+
+    async def _handle_message(self, msg: Dict[str, Any]) -> None:
+        from_user = msg.get("from") or {}
+        user_id = from_user.get("id")
+        chat_id = (msg.get("chat") or {}).get("id")
+        text = (msg.get("text") or "").strip()
+
+        if not chat_id or not user_id:
+            return
+
+        cfg = await self.store.get_settings()
+        admin_id, _, _, reg_done = self._effective_credentials(cfg)
+
+        if not reg_done:
+            expected_wizard_user = admin_id or self._reg_owner_id
+            if expected_wizard_user and user_id != expected_wizard_user:
+                await self.send_text(chat_id, "⛔ دسترسی غیرمجاز: مراحل ثبت‌نام فقط برای مدیر مجاز است.")
+                return
+
+            if text in ("/start", "/menu", "لغو", "/cancel"):
+                if admin_id and not self._reg_admin_id:
+                    self._reg_owner_id = user_id
+                    self._reg_admin_id = admin_id
+                    self._input_state = "reg_phone"
+                    await self.send_text(
+                        chat_id,
+                        f"📝 ادامه ثبت‌نام (شناسه مدیر از قبل: `{admin_id}`)\n\n"
+                        "مرحله ۲ از ۳ — لطفاً **شماره موبایل حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789`):",
+                    )
+                else:
+                    await self._render_registration_step1(chat_id, user_id)
+                return
+
+            await self._process_registration_step(chat_id, user_id, text)
+            return
+
+        if user_id != admin_id:
+            await self.send_text(chat_id, "⛔ دسترسی غیرمجاز: این ربات فقط برای مدیر مجاز قابل استفاده است.")
+            return
+
+        if text in ("/start", "/menu", "لغو", "/cancel"):
+            self._input_state = None
+            self._auth_phone_buffer = None
+            if not await self._is_unlocked():
+                await self._render_unlock_prompt(chat_id)
+                return
+            await self._render_dashboard(chat_id)
+            return
+
+        if not await self._is_unlocked():
+            await self._process_unlock_step(chat_id, text)
+            return
+
+        if self._input_state:
+            await self._process_state_input(chat_id, text)
+            return
+
+        await self._render_dashboard(chat_id)
+
+    async def _process_registration_step(self, chat_id: int, user_id: int, text: str) -> None:
+        state = self._input_state or "reg_admin_id"
+
+        if state == "reg_admin_id":
+            cleaned_id = translate_digits(text).strip()
+            if not cleaned_id.lstrip("-").isdigit() or int(cleaned_id) <= 0:
+                await self.send_text(
+                    chat_id,
+                    "❌ شناسه عددی معتبر نیست. یک عدد صحیح مثبت وارد کنید یا دکمه «استفاده از شناسه فعلی من» را بزنید:",
+                )
+                return
+            self._reg_owner_id = user_id
+            self._reg_admin_id = int(cleaned_id)
+            self._input_state = "reg_phone"
+            await self.send_text(
+                chat_id,
+                f"✅ شناسه مدیر (`ADMIN_USER_ID`) ثبت موقت شد: `{self._reg_admin_id}`\n\n"
+                "📱 مرحله ۲ از ۳ — لطفاً **شماره موبایل حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789` یا `989123456789`):",
+            )
+            return
+
+        if state == "reg_phone":
+            try:
+                norm_phone = str(normalize_phone_number(text))
+            except ValueError:
+                await self.send_text(chat_id, "❌ فرمت شماره موبایل معتبر نیست. مثال: `09123456789`")
+                return
+            self._reg_phone = norm_phone
+            self._input_state = "reg_password"
+            await self.send_text(
+                chat_id,
+                f"✅ شماره موبایل ثبت موقت شد: `{norm_phone}`\n\n"
+                "🔑 مرحله ۳ از ۳ — لطفاً **رمز امنیتی اختصاصی (`SESSION_SECRET_PASSWORD`)** را (حداقل ۶ کاراکتر) ارسال کنید.\n"
+                "این رمز برای قفل پنل ربات و رمزنگاری AES-256 سشن بله در Supabase استفاده می‌شود:",
+            )
+            return
+
+        if state == "reg_password":
+            secret_pw = text.strip()
+            if len(secret_pw) < 6:
+                await self.send_text(chat_id, "❌ رمز عبور باید حداقل ۶ کاراکتر باشد. لطفاً یک رمز قوی‌تر وارد کنید:")
+                return
+
+            final_admin_id = self._reg_admin_id or user_id
+            final_phone = self._reg_phone or ""
+            if not final_phone:
+                await self._render_registration_step1(chat_id, user_id)
+                return
+
+            pw_hash = SessionVault.hash_password(secret_pw)
+            sealed_pw = SessionVault.seal_password_for_recovery(secret_pw, self.settings.bale_bot_token)
+            await self.store.update_settings(
+                admin_user_id=final_admin_id,
+                bale_phone_number=final_phone,
+                secret_password_hash=pw_hash,
+                vault_sealed_password=sealed_pw,
+                registration_completed=True,
+                bot_unlocked=True,
+            )
+            self._input_state = None
+            self._reg_owner_id = None
+            self._reg_admin_id = None
+            self._reg_phone = None
+
+            await self.store.add_log(
+                "INFO",
+                "auth",
+                "ثبت‌نام اولیه مدیر از طریق منوی ربات تکمیل شد.",
+                f"ADMIN_USER_ID={final_admin_id}, PHONE={final_phone}",
+            )
+            kb = self._kb([
+                [("📲 شروع ورود اولیه با کد تایید (OTP)", "sess:otp")],
+                [("🏠 ورود به داشبورد", "menu:home")],
+            ])
+            await self.send_text(
+                chat_id,
+                "🎉 ثبت‌نام با موفقیت تکمیل شد و پنل مدیریت آماده است!\n\n"
+                f"• شناسه مدیر مجاز: `{final_admin_id}`\n"
+                f"• شماره بله: `{final_phone}`\n"
+                "• رمز امنیتی: ✅ ذخیره و رمزنگاری شد\n\n"
+                "اکنون برای اتصال حساب شخصی بله، دکمه زیر را بزنید تا کد تایید ارسال شود:",
+                reply_markup=kb,
+            )
+            return
+
+    async def _process_unlock_step(self, chat_id: int, text: str) -> None:
+        if self._input_state != "unlock_password":
+            try:
+                norm_phone = str(normalize_phone_number(text))
+            except ValueError:
+                await self.send_text(chat_id, "❌ فرمت شماره موبایل معتبر نیست. مثال: `09123456789`")
+                return
+            self._auth_phone_buffer = norm_phone
+            self._input_state = "unlock_password"
+            await self.send_text(chat_id, "🔑 لطفاً **رمز امنیتی اختصاصی** خود را ارسال کنید:")
+            return
+
+        cfg = await self.store.get_settings()
+        _, expected_phone, expected_hash, _ = self._effective_credentials(cfg)
+        input_phone = self._auth_phone_buffer or ""
+        ok = SessionVault.verify_credentials(
+            input_phone=input_phone,
+            input_password=text,
+            expected_phone=expected_phone,
+            expected_password=self.settings.env_session_secret_password,
+            expected_password_hash=expected_hash,
+        )
+        if not ok:
+            self._input_state = "unlock_phone"
+            self._auth_phone_buffer = None
+            await self.store.add_log("WARNING", "auth", "تلاش ناموفق برای بازگشایی قفل پنل مدیریت")
+            await self.send_text(
+                chat_id,
+                "❌ شماره موبایل یا رمز امنیتی نادرست است.\nلطفاً دوباره شماره موبایل را ارسال کنید:",
+            )
+            return
+
+        self._input_state = None
+        self._auth_phone_buffer = None
+        await self.store.update_settings(bot_unlocked=True)
+        await self.store.add_log("INFO", "auth", "پنل مدیریت توسط مدیر بازگشایی شد.")
+
+        restored = self.userbot.is_authenticated or await self.userbot.restore_from_supabase()
+        if restored:
+            await self.send_text(chat_id, "✅ احراز هویت تایید شد و سشن یوزربات متصل است.")
+            await self._render_dashboard(chat_id)
+        else:
+            kb = self._kb([
+                [("📲 شروع ورود اولیه با کد تایید (OTP)", "sess:otp")],
+                [("🏠 ورود به داشبورد", "menu:home")],
+            ])
+            await self.send_text(
+                chat_id,
+                "✅ پنل مدیریت باز شد!\n"
+                "هنوز سشن فعال یوزربات برای حساب شخصی بله در Supabase ثبت نشده است. "
+                "برای فعال‌سازی کامل سیستم، دکمه زیر را بزنید تا کد تایید ارسال شود:",
+                reply_markup=kb,
+            )
+
+    async def _process_state_input(self, chat_id: int, text: str) -> None:
+        state = self._input_state
+
+        if state == "otp_code":
+            status, msg = await self.userbot.submit_otp_code(text)
+            if status == "retry":
+                await self.send_text(chat_id, msg)
+                return
+            if status == "need_password":
+                self._input_state = "otp_2fa"
+                await self.send_text(chat_id, msg)
+                return
+            self._input_state = None
+            await self.send_text(chat_id, msg)
+            await self._render_session_menu(chat_id)
+            return
+
+        if state == "otp_2fa":
+            status, msg = await self.userbot.submit_2fa_password(text)
+            if status == "retry":
+                await self.send_text(chat_id, msg)
+                return
+            self._input_state = None
+            await self.send_text(chat_id, msg)
+            await self._render_session_menu(chat_id)
+            return
+
+        if state == "reunlock_phone":
+            try:
+                norm = str(normalize_phone_number(text))
+            except ValueError:
+                await self.send_text(chat_id, "❌ شماره موبایل نامعتبر است. دوباره ارسال کنید:")
+                return
+            self._auth_phone_buffer = norm
+            self._input_state = "reunlock_password"
+            await self.send_text(chat_id, "🔑 اکنون رمز امنیتی اختصاصی سشن را ارسال کنید:")
+            return
+
+        if state == "reunlock_password":
+            cfg = await self.store.get_settings()
+            _, expected_phone, expected_hash, _ = self._effective_credentials(cfg)
+            ok = SessionVault.verify_credentials(
+                self._auth_phone_buffer or "",
+                text,
+                expected_phone,
+                expected_password=self.settings.env_session_secret_password,
+                expected_password_hash=expected_hash,
+            )
+            self._input_state = None
+            self._auth_phone_buffer = None
+            if not ok:
+                await self.send_text(chat_id, "❌ شماره یا رمز امنیتی نادرست است.")
+                await self._render_session_menu(chat_id)
+                return
+            restored = await self.userbot.restore_from_supabase()
+            if restored:
+                await self.send_text(chat_id, f"✅ سشن رمزگشایی و متصل شد: {self.userbot.account_summary}")
+            else:
+                await self.send_text(chat_id, "⚠️ سشنی در Supabase یافت نشد یا منقضی شده است. از ورود OTP استفاده کنید.")
+            await self._render_session_menu(chat_id)
+            return
+
+        if state == "edit_admin_id":
+            cleaned_id = translate_digits(text).strip()
+            if not cleaned_id.lstrip("-").isdigit() or int(cleaned_id) <= 0:
+                await self.send_text(chat_id, "❌ شناسه عددی نامعتبر است. یک عدد صحیح مثبت وارد کنید:")
+                return
+            new_admin_id = int(cleaned_id)
+            self._input_state = None
+            await self.store.update_settings(admin_user_id=new_admin_id)
+            await self.store.add_log("INFO", "auth", f"شناسه مدیر مجاز تغییر یافت به {new_admin_id}")
+            await self.send_text(chat_id, f"✅ شناسه مدیر مجاز (`ADMIN_USER_ID`) به `{new_admin_id}` تغییر یافت.")
+            await self._render_auth_settings_menu(chat_id)
+            return
+
+        if state == "edit_bale_phone":
+            try:
+                new_phone = str(normalize_phone_number(text))
+            except ValueError:
+                await self.send_text(chat_id, "❌ فرمت شماره موبایل معتبر نیست. مثال: `09123456789`")
+                return
+            self._input_state = None
+            old_phone, old_pass = await self.userbot._resolve_credentials()
+            if new_phone != old_phone:
+                await self.userbot.update_session_credentials(old_phone, old_pass, new_phone, old_pass)
+                await self.store.update_settings(bale_phone_number=new_phone)
+                await self.store.add_log("INFO", "auth", f"شماره موبایل یوزربات تغییر یافت به {new_phone}")
+                await self.send_text(
+                    chat_id,
+                    f"✅ شماره موبایل به `{new_phone}` تغییر یافت و سشن قبلی پاک شد.\n"
+                    "اکنون از منوی «مدیریت سشن یوزربات» با شماره جدید OTP بگیرید.",
+                )
+            else:
+                await self.send_text(chat_id, "ℹ️ شماره جدید با شماره فعلی یکسان است.")
+            await self._render_auth_settings_menu(chat_id)
+            return
+
+        if state == "edit_secret_password":
+            new_pw = text.strip()
+            if len(new_pw) < 6:
+                await self.send_text(chat_id, "❌ رمز عبور باید حداقل ۶ کاراکتر باشد. دوباره ارسال کنید:")
+                return
+            self._input_state = None
+            cur_phone, old_pw = await self.userbot._resolve_credentials()
+            migrate_res = await self.userbot.update_session_credentials(cur_phone, old_pw, cur_phone, new_pw)
+            pw_hash = SessionVault.hash_password(new_pw)
+            sealed_pw = SessionVault.seal_password_for_recovery(new_pw, self.settings.bale_bot_token)
+            await self.store.update_settings(secret_password_hash=pw_hash, vault_sealed_password=sealed_pw)
+            await self.store.add_log("INFO", "auth", "رمز امنیتی پنل و رمزنگاری سشن بروزرسانی شد.")
+            note = " سشن ذخیره‌شده نیز با رمز جدید بازرمزنگاری شد." if migrate_res == "reencrypted" else ""
+            await self.send_text(chat_id, f"✅ رمز امنیتی اختصاصی با موفقیت تغییر یافت.{note}")
+            await self._render_auth_settings_menu(chat_id)
+            return
+
+        if state == "target_channel":
+            self._input_state = None
+            ref = normalize_channel_ref(text)
+            if not ref:
+                await self.send_text(chat_id, "❌ شناسه کانال نامعتبر است.")
+                return
+            update_fields: Dict[str, Any] = {"target_channel_ref": ref, "target_channel_id": None}
+            if self.userbot.is_authenticated:
+                try:
+                    resolved = await self.userbot.resolve_channel(ref, auto_join=False)
+                    update_fields["target_channel_id"] = resolved.channel_id
+                    update_fields["target_channel_title"] = resolved.title
+                    if resolved.username and not (await self.store.get_settings()).get("my_channel_tag"):
+                        update_fields["my_channel_tag"] = f"@{resolved.username}"
+                except Exception as exc:
+                    await self.send_text(chat_id, f"⚠️ شناسه ذخیره شد اما بررسی آنلاین با خطا مواجه شد: {exc}")
+            await self.store.update_settings(**update_fields)
+            await self.send_text(chat_id, f"✅ کانال هدف به `{ref}` تغییر یافت.")
+            await self._render_target_menu(chat_id)
+            return
+
+        if state == "my_tag":
+            self._input_state = None
+            tag = normalize_channel_tag(text)
+            await self.store.update_settings(my_channel_tag=tag)
+            await self.send_text(chat_id, f"✅ آیدی کانال شما برای جایگزینی به `{tag}` تنظیم شد.")
+            await self._render_target_menu(chat_id)
+            return
+
+        if state == "custom_sentence":
+            self._input_state = None
+            await self.store.update_settings(custom_sentence=text.strip())
+            await self.send_text(chat_id, "✅ جمله اختصاصی (قاعده ۱ در ۱۰) ذخیره شد.")
+            await self._render_target_menu(chat_id)
+            return
+
+        if state and state.startswith("add_"):
+            feature_type = state[4:]
+            self._input_state = None
+            ref = normalize_channel_ref(text)
+            if not ref:
+                await self.send_text(chat_id, "❌ شناسه یا لینک کانال معتبر نیست.")
+                return
+            cid: Optional[int] = None
+            uname = ""
+            title = ""
+            if self.userbot.is_authenticated:
+                try:
+                    resolved = await self.userbot.resolve_channel(
+                        ref, auto_join=(feature_type in ("inspiration", "copy_source"))
+                    )
+                    cid = resolved.channel_id
+                    uname = resolved.username
+                    title = resolved.title
+                except Exception as exc:
+                    await self.send_text(chat_id, f"⚠️ کانال ثبت شد ولی هم‌اکنون در بله قابل رزولوشن نبود: {exc}")
+            await self.store.add_channel(
+                feature_type=feature_type,
+                channel_ref=ref,
+                channel_id=cid,
+                channel_username=uname,
+                channel_title=title,
+            )
+            await self.send_text(chat_id, f"✅ کانال `{title or ref}` به فهرست اضافه شد.")
+            await self._render_channels_menu(chat_id, feature_type)
+            return
+
+        self._input_state = None
+        await self._render_dashboard(chat_id)
+
+    async def _handle_callback(self, cb: Dict[str, Any]) -> None:
+        cb_id = cb["id"]
+        from_user = cb.get("from") or {}
+        user_id = from_user.get("id")
+        msg = cb.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        message_id = msg.get("message_id")
+        data = cb.get("data") or ""
+
+        if not user_id or not chat_id:
+            return
+
+        cfg = await self.store.get_settings()
+        admin_id, _, _, reg_done = self._effective_credentials(cfg)
+
+        if not reg_done:
+            expected_wizard_user = admin_id or self._reg_owner_id
+            if expected_wizard_user and user_id != expected_wizard_user:
+                await self.answer_callback(cb_id, "⛔ دسترسی غیرمجاز")
+                return
+            await self.answer_callback(cb_id)
+            if data.startswith("reg:use_id:"):
+                chosen_id = int(data.split(":")[2])
+                self._reg_owner_id = user_id
+                self._reg_admin_id = chosen_id
+                self._input_state = "reg_phone"
+                await self.edit_or_send(
+                    chat_id,
+                    message_id,
+                    f"✅ شناسه مدیر (`ADMIN_USER_ID`) ثبت موقت شد: `{chosen_id}`\n\n"
+                    "📱 مرحله ۲ از ۳ — لطفاً **شماره موبایل حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789`):",
+                )
+            else:
+                await self._render_registration_step1(chat_id, user_id, message_id)
+            return
+
+        if user_id != admin_id:
+            await self.answer_callback(cb_id, "⛔ دسترسی غیرمجاز")
+            return
+
+        await self.answer_callback(cb_id)
+
+        if not await self._is_unlocked():
+            await self._render_unlock_prompt(chat_id, message_id)
+            return
+
+        if data == "menu:home":
+            self._input_state = None
+            await self._render_dashboard(chat_id, message_id)
+        elif data == "menu:target":
+            await self._render_target_menu(chat_id, message_id)
+        elif data == "menu:features":
+            await self._render_features_menu(chat_id, message_id)
+        elif data == "menu:ch_insp":
+            await self._render_channels_menu(chat_id, "inspiration", message_id)
+        elif data == "menu:ch_copy":
+            await self._render_channels_menu(chat_id, "copy_source", message_id)
+        elif data == "menu:ch_comp":
+            await self._render_channels_menu(chat_id, "competitor", message_id)
+        elif data == "menu:session":
+            await self._render_session_menu(chat_id, message_id)
+        elif data == "menu:auth_settings":
+            await self._render_auth_settings_menu(chat_id, message_id)
+        elif data in ("menu:logs", "logs:all"):
+            await self._render_logs_menu(chat_id, errors_only=False, message_id=message_id)
+        elif data == "logs:errors":
+            await self._render_logs_menu(chat_id, errors_only=True, message_id=message_id)
+
+        elif data.startswith("ask:"):
+            target = data.split(":", 1)[1]
+            self._input_state = target
+            prompts = {
+                "target_channel": "📢 لطفاً یوزرنیم (`@channel`)، لینک (`ble.ir/...`) یا شناسه عددی **کانال هدف** را ارسال کنید:",
+                "my_tag": "🆔 لطفاً **آیدی کانال خودتان** (مثلاً `@mychannel`) را برای جایگزینی در پست‌ها ارسال کنید:",
+                "custom_sentence": "📝 لطفاً **جمله اختصاصی** خود را (که هر ۱۰ پست کپی یک‌بار در انتها درج می‌شود) ارسال کنید:",
+                "add_inspiration": "💡 لطفاً یوزرنیم یا لینک کانال **الهام** (ویژگی ۱) را ارسال کنید:",
+                "add_copy_source": "📋 لطفاً یوزرنیم یا لینک کانال **مبدا کپی** (ویژگی ۲) را ارسال کنید:",
+                "add_competitor": "🕵️ لطفاً یوزرنیم یا لینک کانال **رقیب** (ویژگی ۳) را ارسال کنید:",
+                "edit_admin_id": "🆔 لطفاً **شناسه عددی جدید مدیر (`ADMIN_USER_ID`)** را ارسال کنید:",
+                "edit_bale_phone": "📱 لطفاً **شماره موبایل جدید حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789`):",
+                "edit_secret_password": "🔑 لطفاً **رمز امنیتی جدید (`SESSION_SECRET_PASSWORD`)** را (حداقل ۶ کاراکتر) ارسال کنید:",
+            }
+            await self.send_text(chat_id, prompts.get(target, "لطفاً مقدار جدید را ارسال کنید:"))
+
+        elif data.startswith("delch:"):
+            _, feature_type, ch_uuid = data.split(":", 2)
+            await self.store.remove_channel(ch_uuid)
+            await self._render_channels_menu(chat_id, feature_type, message_id)
+
+        elif data.startswith("toggle:"):
+            num = int(data.split(":")[1])
+            cfg = await self.store.get_settings()
+            col = f"feature{num}_enabled"
+            await self.store.update_settings(**{col: not bool(cfg.get(col))})
+            await self._render_features_menu(chat_id, message_id)
+
+        elif data.startswith("run:"):
+            num = int(data.split(":")[1])
+            if self.orchestrator.is_running(num):
+                await self.send_text(chat_id, f"⏳ ویژگی {num} هم‌اکنون در حال اجرا است.")
+                return
+            await self.send_text(chat_id, f"🚀 اجرای فوری ویژگی {num} در پس‌زمینه آغاز شد. پس از اتمام نتیجه گزارش می‌شود.")
+
+            async def _runner(n: int) -> None:
+                if n == 1:
+                    res = await self.orchestrator.run_feature_1(manual=True)
+                elif n == 2:
+                    res = await self.orchestrator.run_feature_2(manual=True)
+                else:
+                    res = await self.orchestrator.run_feature_3(manual=True)
+                await self.send_text(chat_id, f"📊 نتیجه اجرای ویژگی {n}:\n{res}")
+
+            self._spawn(_runner(num))
+
+        elif data == "sess:check":
+            healthy = self.userbot.is_connected
+            if not healthy and self.userbot.is_authenticated:
+                await self.userbot.restore_from_supabase()
+                healthy = self.userbot.is_connected
+            status_msg = (
+                f"🟢 اتصال یوزربات سالم است.\nحساب: {self.userbot.account_summary}"
+                if healthy
+                else "🔴 یوزربات متصل نیست. لطفاً قفل‌گشایی یا ورود با OTP انجام دهید."
+            )
+            await self.send_text(chat_id, status_msg)
+
+        elif data == "sess:otp":
+            ok, msg_txt = await self.userbot.begin_otp_login()
+            if ok:
+                self._input_state = "otp_code"
+            await self.send_text(chat_id, msg_txt)
+
+        elif data == "sess:unlock":
+            self._input_state = "reunlock_phone"
+            self._auth_phone_buffer = None
+            await self.send_text(chat_id, "📱 لطفاً شماره موبایل حساب بله را ارسال کنید:")
+
+        elif data == "sess:logout":
+            await self.userbot.clear_session_and_logout()
+            await self.send_text(chat_id, "🚪 سشن یوزربات با موفقیت از حافظه و Supabase پاک شد.")
+            await self._render_session_menu(chat_id, message_id)
+
+        elif data == "sess:lock_bot":
+            await self.store.update_settings(bot_unlocked=False)
+            await self._render_unlock_prompt(chat_id, message_id)
+
+    async def run_forever(self) -> None:
+        logger.info("BaleControlBot polling started (tapi.bale.ai).")
+        await self.start_http()
+        while not self._stop_event.is_set():
+            try:
+                updates = await self._api("getUpdates", {"offset": self._offset, "limit": 50, "timeout": 25})
+                if isinstance(updates, list):
+                    for upd in updates:
+                        uid = upd.get("update_id")
+                        if isinstance(uid, int) and uid >= self._offset:
+                            self._offset = uid + 1
+                        if "message" in upd:
+                            self._spawn(self._handle_message(upd["message"]))
+                        elif "callback_query" in upd:
+                            self._spawn(self._handle_callback(upd["callback_query"]))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Control bot polling error: %s", exc)
+                await asyncio.sleep(3.0)
+
+
+# ==============================================================================
+# 10. Render Health Check Web Server & Application Entrypoint
+# ==============================================================================
+@web.middleware
+async def noindex_middleware(request: web.Request, handler):
+    response = await handler(request)
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+
+class HealthWebServer:
+    def __init__(self, port: int, store: SupabaseStore, userbot: BaleUserbotManager) -> None:
+        self.port = port
+        self.store = store
+        self.userbot = userbot
+        self._app = web.Application(middlewares=[noindex_middleware])
+        self._app.router.add_get("/", self._handle_health)
+        self._app.router.add_get("/health", self._handle_health)
+        self._runner: web.AppRunner | None = None
+
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        db_ok = await self.store.health_check()
+        payload = {
+            "status": "ok" if db_ok else "degraded",
+            "supabase": db_ok,
+            "userbot_authenticated": self.userbot.is_authenticated,
+            "userbot_connected": self.userbot.is_connected,
+        }
+        return web.json_response(payload, status=200)
+
+    async def start(self) -> None:
+        self._runner = web.AppRunner(self._app, access_log=None)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, host="0.0.0.0", port=self.port)
+        await site.start()
+        logger.info("Health check server listening on 0.0.0.0:%d", self.port)
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            logger.info("Health check server stopped.")
+
+
+def configure_logging(level_name: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level_name, logging.INFO),
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        stream=sys.stdout,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
+async def run_service() -> None:
+    settings = load_settings()
+    configure_logging(settings.log_level)
+
+    store = SupabaseStore(settings.supabase_url, settings.supabase_service_role_key)
+    await store.start()
+
+    ai_engine = AIEngine(settings)
+    await ai_engine.start()
+
+    userbot = BaleUserbotManager(settings, store)
+    orchestrator = PipelineOrchestrator(settings, store, ai_engine, userbot)
+    scheduler = AutomationScheduler(settings, store, userbot, orchestrator)
+    control_bot = BaleControlBot(settings, store, userbot, orchestrator)
+    web_server = HealthWebServer(settings.port, store, userbot)
+
+    await web_server.start()
+
+    try:
+        await control_bot.sync_env_seed()
+        restored = await userbot.restore_from_supabase()
+        if restored:
+            logger.info("Userbot session silently recovered from Supabase on startup.")
+        else:
+            logger.info("No saved userbot session yet; awaiting admin onboarding/OTP via Control Bot.")
+    except Exception as exc:
+        logger.warning("Initial userbot session recovery encountered an issue: %s", exc)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown(sig_name: str) -> None:
+        logger.info("Received %s — initiating graceful shutdown...", sig_name)
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown, sig.name)
+        except NotImplementedError:
+            pass
+
+    bot_task = asyncio.create_task(control_bot.run_forever(), name="control_bot")
+    sched_task = asyncio.create_task(scheduler.run_forever(), name="scheduler")
+
+    await stop_event.wait()
+
+    logger.info("Flushing state and shutting down engines...")
+    await scheduler.stop()
+    await control_bot.close()
+
+    for task in (bot_task, sched_task):
+        task.cancel()
+    await asyncio.gather(bot_task, sched_task, return_exceptions=True)
+
+    await userbot.shutdown()
+    await ai_engine.close()
+    await web_server.stop()
+    await store.close()
+    logger.info("Service stopped cleanly.")
+
+
+def main() -> None:
+    try:
+        asyncio.run(run_service())
+    except ConfigurationError as exc:
+        print(f"[CONFIG ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
