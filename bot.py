@@ -27,7 +27,7 @@ from urllib.parse import quote, unquote
 import httpx
 from aiohttp import web
 from baleclient import Client
-from baleclient.enums import AuthErrors, ChatType, GroupType, SendCodeType
+from baleclient.enums import AuthErrors, ChatType, GroupType, PeerType, SendCodeType
 from baleclient.exceptions import BaleClientError, BaleError
 from baleclient.methods import StartPhoneAuth, ValidateCode, ValidatePassword
 from baleclient.types import FileInput, FullGroup, Message
@@ -1341,12 +1341,26 @@ class BaleUserbotManager:
         except Exception:
             return False
 
+    @staticmethod
+    def _extract_client_identity(me: Any) -> Tuple[Optional[int], str]:
+        if me is None:
+            return None, ""
+        user_obj = getattr(me, "user", None)
+        uid = getattr(me, "id", None)
+        if uid is None and user_obj is not None:
+            uid = getattr(user_obj, "id", None)
+        name = getattr(user_obj, "name", None)
+        if not name:
+            name = getattr(me, "name", None)
+        return uid, str(name or "")
+
     @property
     def account_summary(self) -> str:
         if not self.is_authenticated or self._client is None:
             return "متصل نیست"
-        me = self._client.me
-        return f"{me.name or 'حساب شخصی'} (شناسه: {me.id})"
+        me = getattr(self._client, "me", None) or getattr(self._client, "_me", None)
+        uid, display_name = self._extract_client_identity(me)
+        return f"{display_name or 'حساب شخصی'} (شناسه: {uid if uid is not None else '?'})"
 
     async def restore_from_supabase(self) -> bool:
         async with self._client_lock:
@@ -1400,11 +1414,12 @@ class BaleUserbotManager:
             return
         encrypted = SessionVault.encrypt_session(raw_bytes, password, phone)
         me = getattr(self._client, "_me", None)
+        uid, display_name = self._extract_client_identity(me)
         await self.store.upsert_session(
             phone_number=phone,
             encrypted_session=encrypted,
-            bale_user_id=getattr(me, "id", None),
-            account_name=getattr(me, "name", "") or "",
+            bale_user_id=uid,
+            account_name=display_name,
             is_active=True,
         )
 
@@ -1450,11 +1465,12 @@ class BaleUserbotManager:
 
             reencrypted = SessionVault.encrypt_session(raw_bytes, new_password, new_phone)
             me = getattr(self._client, "_me", None)
+            uid, display_name = self._extract_client_identity(me)
             await self.store.upsert_session(
                 phone_number=new_phone,
                 encrypted_session=reencrypted,
-                bale_user_id=(row or {}).get("bale_user_id") or getattr(me, "id", None),
-                account_name=(row or {}).get("account_name") or (getattr(me, "name", "") or ""),
+                bale_user_id=(row or {}).get("bale_user_id") or uid,
+                account_name=(row or {}).get("account_name") or display_name,
                 is_active=True,
             )
             return "reencrypted"
@@ -1788,7 +1804,7 @@ class BaleUserbotManager:
             dialogs = await client.load_dialogs(limit=40)
             results: List[ResolvedChannel] = []
             for d in dialogs:
-                if d.peer.type in (ChatType.CHANNEL, ChatType.GROUP):
+                if d.peer.type == PeerType.GROUP:
                     try:
                         fg = await client.get_full_group(d.peer.id)
                         if fg.group_type == GroupType.CHANNEL:
@@ -2560,7 +2576,15 @@ class BaleControlBot:
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _on_done(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.exception("Unhandled ControlBot task error", exc_info=exc)
+
+        task.add_done_callback(_on_done)
 
     async def _api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Any:
         await self.start_http()
@@ -3405,6 +3429,30 @@ class BaleControlBot:
         await self.send_text(chat_id, summary_msg)
         await self._render_session_menu(chat_id)
 
+    async def _safe_handle_message(self, msg: Dict[str, Any]) -> None:
+        try:
+            await self._handle_message(msg)
+        except Exception as exc:
+            logger.exception("Error handling incoming message: %s", exc)
+            chat_id = (msg.get("chat") or {}).get("id")
+            if chat_id:
+                try:
+                    await self.send_text(chat_id, f"❌ خطای داخلی ربات: {exc}")
+                except Exception:
+                    pass
+
+    async def _safe_handle_callback(self, cb: Dict[str, Any]) -> None:
+        try:
+            await self._handle_callback(cb)
+        except Exception as exc:
+            logger.exception("Error handling callback query: %s", exc)
+            chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+            if chat_id:
+                try:
+                    await self.send_text(chat_id, f"❌ خطای داخلی دکمه: {exc}")
+                except Exception:
+                    pass
+
     async def run_forever(self) -> None:
         logger.info("BaleControlBot polling started (tapi.bale.ai).")
         await self.start_http()
@@ -3417,9 +3465,9 @@ class BaleControlBot:
                         if isinstance(uid, int) and uid >= self._offset:
                             self._offset = uid + 1
                         if "message" in upd:
-                            self._spawn(self._handle_message(upd["message"]))
+                            self._spawn(self._safe_handle_message(upd["message"]))
                         elif "callback_query" in upd:
-                            self._spawn(self._handle_callback(upd["callback_query"]))
+                            self._spawn(self._safe_handle_callback(upd["callback_query"]))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
