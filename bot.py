@@ -4,12 +4,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import mimetypes
 import os
 import random
 import re
+import secrets
 import shutil
 import signal
 import sys
@@ -64,9 +66,9 @@ def translate_digits(value: str) -> str:
 
 
 def clean_otp_code(raw_code: str) -> str:
-    """Normalize OTP input: convert Persian/Arabic numerals, strip RTL marks/spaces/dashes, and extract digits if wrapped in SMS text."""
+    """Normalize OTP input: convert Persian/Arabic numerals, strip RTL marks/separators, and extract digits if wrapped in SMS text."""
     translated = translate_digits(raw_code or "")
-    stripped = re.sub(r"[\s\-_\u200b-\u200f\u202a-\u202e\ufeff]+", "", translated)
+    stripped = re.sub(r"[\s\-_*#./\u200b-\u200f\u202a-\u202e\ufeff]+", "", translated)
     if stripped.isdigit():
         return stripped
     match = re.search(r"\d{4,8}", translated)
@@ -246,6 +248,7 @@ class Settings:
     feature3_interval_minutes: int
     post_spacing_seconds: int
     max_media_mb: int
+    public_base_url: str = ""
 
     @property
     def max_media_bytes(self) -> int:
@@ -318,6 +321,7 @@ def load_settings() -> Settings:
         feature3_interval_minutes=max(30, int(_optional_int_env("FEATURE3_INTERVAL_MINUTES", 360) or 360)),
         post_spacing_seconds=max(60, int(_optional_int_env("POST_SPACING_SECONDS", 1200) or 1200)),
         max_media_mb=max(1, int(_optional_int_env("MAX_MEDIA_MB", 45) or 45)),
+        public_base_url=(os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL") or "").strip().rstrip("/"),
     )
 
 
@@ -1277,6 +1281,34 @@ class BaleUserbotManager:
         self._client_lock = asyncio.Lock()
         self._pending_auth: Optional[PendingAuthState] = None
         self._connected = False
+        self._web_otp_token: Optional[str] = None
+        self._web_otp_chat_id: Optional[int] = None
+
+    def issue_web_otp_token(self, chat_id: int) -> str:
+        token = secrets.token_urlsafe(24)
+        self._web_otp_token = token
+        self._web_otp_chat_id = chat_id
+        return token
+
+    def verify_web_otp_token(self, token: str) -> bool:
+        if not token or not self._web_otp_token or self._pending_auth is None:
+            return False
+        return hmac.compare_digest(token.strip(), self._web_otp_token)
+
+    def clear_web_otp_token(self) -> None:
+        self._web_otp_token = None
+
+    @property
+    def has_pending_auth(self) -> bool:
+        return self._pending_auth is not None
+
+    @property
+    def pending_needs_2fa(self) -> bool:
+        return bool(self._pending_auth and self._pending_auth.needs_password)
+
+    @property
+    def web_otp_chat_id(self) -> Optional[int]:
+        return self._web_otp_chat_id
 
     def _session_file_for(self, phone: str) -> Path:
         safe = re.sub(r"[^\d]", "", phone or "") or "default"
@@ -1527,22 +1559,31 @@ class BaleUserbotManager:
 
                 if any(k in msg_lower for k in ("expired", "timeout", "restart")):
                     self._pending_auth = None
-                    return "failed", f"⏰ کد تایید منقضی شده یا نشست ورود بسته شده است (`{raw_msg}`). لطفاً دوباره روی دکمه ورود با کد تایید (OTP) بزنید."
+                    self._web_otp_token = None
+                    return "failed", (
+                        f"⏰ کد تایید منقضی شده یا توسط بله باطل شد (`{raw_msg}`).\n"
+                        "⚠️ توجه: اگر کد را به‌صورت عدد پیوسته داخل چت بله ارسال کنید، سیستم امنیتی بله آن را فوراً باطل می‌کند.\n"
+                        "لطفاً دوباره دکمه ورود با OTP را بزنید و کد را از طریق لینک صفحه امن وب وارد کنید (یا بین ارقام ستاره بگذارید، مثلاً `1*2*3*4*5`)."
+                    )
 
                 if "unoccupied" in msg_lower or "sign_up" in msg_lower:
                     self._pending_auth = None
+                    self._web_otp_token = None
                     return "failed", "❌ این شماره هنوز در بله ثبت‌نام نشده است."
 
                 if any(k in msg_lower for k in ("limit", "flood", "many", "block", "ban")):
                     self._pending_auth = None
+                    self._web_otp_token = None
                     return "failed", f"🚫 محدودیت موقت از سمت بله (`{raw_msg}`). لطفاً چند دقیقه صبر کرده و دوباره تلاش کنید."
 
                 self._pending_auth = None
+                self._web_otp_token = None
                 detail = raw_msg if raw_msg else "پاسخ خالی از سرور بله (احتمالاً کد منقضی شده یا درخواستی تکراری بوده است)"
                 return "failed", f"❌ خطای تایید کد از سمت بله: `{detail}`\nلطفاً دوباره دکمه «ورود با کد تایید (OTP)» را بزنید."
 
             if not isinstance(content, (bytes, bytearray)) or not content:
                 self._pending_auth = None
+                self._web_otp_token = None
                 await self.store.add_log("ERROR", "userbot_auth", "پاسخ باینری خالی از ValidateCode")
                 return "failed", "❌ پاسخ خالی از سرور بله دریافت شد. لطفاً دوباره ورود با OTP را آغاز کنید."
 
@@ -1551,11 +1592,13 @@ class BaleUserbotManager:
                 self._client._parse_session_content(bytes(content))
             except Exception as exc:
                 self._pending_auth = None
+                self._web_otp_token = None
                 logger.exception("Failed to parse Bale session payload after OTP validation")
                 await self.store.add_log("ERROR", "userbot_auth", "خطا در پردازش توکن سشن بله", str(exc))
                 return "failed", f"❌ کد تایید شد اما پردازش توکن نشست بله با خطا مواجه شد: {exc}"
 
             self._pending_auth = None
+            self._web_otp_token = None
             await self.persist_current_session()
             await self._client.start(run_in_background=True, signal_handling=False)
             await asyncio.sleep(1.5)
@@ -1583,10 +1626,12 @@ class BaleUserbotManager:
                 if any(k in msg_lower for k in ("wrong", "invalid", "incorrect")):
                     return "retry", f"❌ رمز دو مرحله‌ای اشتباه است (`{raw_msg}`). لطفاً دوباره تلاش کنید:"
                 self._pending_auth = None
+                self._web_otp_token = None
                 return "failed", f"❌ خطای تایید رمز دو مرحله‌ای از سمت بله: `{raw_msg or 'پاسخ نامشخص'}`"
 
             if not isinstance(content, (bytes, bytearray)) or not content:
                 self._pending_auth = None
+                self._web_otp_token = None
                 return "failed", "❌ پاسخ خالی از سرور بله هنگام بررسی رمز دو مرحله‌ای دریافت شد."
 
             try:
@@ -1594,9 +1639,11 @@ class BaleUserbotManager:
                 self._client._parse_session_content(bytes(content))
             except Exception as exc:
                 self._pending_auth = None
+                self._web_otp_token = None
                 return "failed", f"❌ خطا در پردازش نشست پس از تایید رمز: {exc}"
 
             self._pending_auth = None
+            self._web_otp_token = None
             await self.persist_current_session()
             await self._client.start(run_in_background=True, signal_handling=False)
             await asyncio.sleep(1.5)
@@ -3317,6 +3364,26 @@ class BaleControlBot:
             ok, msg_txt = await self.userbot.begin_otp_login()
             if ok:
                 self._input_state = "otp_code"
+                web_token = self.userbot.issue_web_otp_token(chat_id)
+                base_url = self.settings.public_base_url
+                if base_url:
+                    otp_url = f"{base_url}/otp?token={web_token}"
+                    msg_txt = (
+                        f"{msg_txt}\n\n"
+                        "⚠️ **نکته بسیار مهم درباره باطل شدن کد در بله:**\n"
+                        "پیام‌رسان بله در صورت ارسال کد ورود به‌صورت عدد ساده داخل چت بله، آن را فوراً باطل (`PHONE_CODE_EXPIRED`) می‌کند.\n\n"
+                        "🌐 **روش ۱ (پیشنهادی و بدون خطا — صفحه امن وب):**\n"
+                        f"روی لینک یک‌بارمصرف زیر بزنید و کد را در مرورگر وارد کنید:\n{otp_url}\n\n"
+                        "💬 **روش ۲ (داخل چت با ستاره بین ارقام):**\n"
+                        "یا بین تک‌تک ارقام ستاره بگذارید و همین‌جا بفرستید (مثلاً: `1*2*3*4*5`)."
+                    )
+                else:
+                    msg_txt = (
+                        f"{msg_txt}\n\n"
+                        "⚠️ **نکته مهم:** اگر کد را به‌صورت عدد پیوسته داخل چت بله بفرستید ممکن است بله آن را باطل کند.\n"
+                        "لطفاً بین ارقام ستاره بگذارید (مثلاً `1*2*3*4*5`) یا آدرس `/otp?token="
+                        f"{web_token}` را در دامنه Render خود باز کنید."
+                    )
             await self.send_text(chat_id, msg_txt)
 
         elif data == "sess:unlock":
@@ -3332,6 +3399,11 @@ class BaleControlBot:
         elif data == "sess:lock_bot":
             await self.store.update_settings(bot_unlocked=False)
             await self._render_unlock_prompt(chat_id, message_id)
+
+    async def notify_web_otp_success(self, chat_id: int, summary_msg: str) -> None:
+        self._input_state = None
+        await self.send_text(chat_id, summary_msg)
+        await self._render_session_menu(chat_id)
 
     async def run_forever(self) -> None:
         logger.info("BaleControlBot polling started (tapi.bale.ai).")
@@ -3366,13 +3438,22 @@ async def noindex_middleware(request: web.Request, handler):
 
 
 class HealthWebServer:
-    def __init__(self, port: int, store: SupabaseStore, userbot: BaleUserbotManager) -> None:
+    def __init__(
+        self,
+        port: int,
+        store: SupabaseStore,
+        userbot: BaleUserbotManager,
+        on_web_auth_success: Optional[Callable[[int, str], Coroutine[Any, Any, None]]] = None,
+    ) -> None:
         self.port = port
         self.store = store
         self.userbot = userbot
+        self.on_web_auth_success = on_web_auth_success
         self._app = web.Application(middlewares=[noindex_middleware])
         self._app.router.add_get("/", self._handle_health)
         self._app.router.add_get("/health", self._handle_health)
+        self._app.router.add_get("/otp", self._handle_otp_get)
+        self._app.router.add_post("/otp", self._handle_otp_post)
         self._runner: web.AppRunner | None = None
 
     async def _handle_health(self, request: web.Request) -> web.Response:
@@ -3384,6 +3465,155 @@ class HealthWebServer:
             "userbot_connected": self.userbot.is_connected,
         }
         return web.json_response(payload, status=200)
+
+    @staticmethod
+    def _render_otp_page(
+        *,
+        title: str,
+        body_html: str,
+        token: str = "",
+        step: str = "otp",
+        show_form: bool = False,
+        notice: str = "",
+        is_error: bool = False,
+    ) -> web.Response:
+        notice_block = ""
+        if notice:
+            cls = "alert error" if is_error else "alert ok"
+            notice_block = f'<div class="{cls}">{html.escape(notice)}</div>'
+
+        form_block = ""
+        if show_form:
+            if step == "2fa":
+                label = "رمز دو مرحله‌ای حساب بله (2FA)"
+                field_name = "password"
+                input_type = "password"
+                placeholder = "رمز دو مرحله‌ای را وارد کنید"
+            else:
+                label = "کد تایید ارسال‌شده به بله یا پیامک"
+                field_name = "code"
+                input_type = "text"
+                placeholder = "مثلاً 12345"
+
+            form_block = f"""
+            <form method="post" action="/otp">
+              <input type="hidden" name="token" value="{html.escape(token)}" />
+              <input type="hidden" name="step" value="{html.escape(step)}" />
+              <label for="val">{html.escape(label)}</label>
+              <input id="val" name="{field_name}" type="{input_type}" placeholder="{html.escape(placeholder)}" required autofocus autocomplete="one-time-code" />
+              <button type="submit">تایید و اتصال سشن</button>
+            </form>
+            """
+
+        doc = f"""<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>{html.escape(title)}</title>
+  <style>
+    body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}}
+    .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px;max-width:420px;width:100%;box-shadow:0 20px 50px rgba(0,0,0,.4)}}
+    h1{{font-size:1.2rem;margin:0 0 12px;color:#38bdf8}}
+    p{{font-size:.95rem;line-height:1.7;color:#cbd5e1}}
+    label{{display:block;margin:14px 0 8px;font-weight:600;font-size:.9rem}}
+    input{{width:100%;box-sizing:border-box;padding:12px 14px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:1.05rem;text-align:center;direction:ltr}}
+    button{{width:100%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:#0ea5e9;color:#fff;font-weight:700;font-size:1rem;cursor:pointer}}
+    button:hover{{background:#0284c7}}
+    .alert{{padding:12px;border-radius:10px;margin:12px 0;font-size:.9rem;line-height:1.6}}
+    .alert.error{{background:#450a0a;border:1px solid #ef4444;color:#fecaca}}
+    .alert.ok{{background:#052e16;border:1px solid #22c55e;color:#bbf7d0}}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(title)}</h1>
+    {notice_block}
+    {body_html}
+    {form_block}
+  </div>
+</body>
+</html>"""
+        return web.Response(text=doc, content_type="text/html", charset="utf-8")
+
+    async def _handle_otp_get(self, request: web.Request) -> web.Response:
+        token = (request.query.get("token") or "").strip()
+        if not self.userbot.verify_web_otp_token(token):
+            return self._render_otp_page(
+                title="لینک منقضی یا نامعتبر",
+                body_html="<p>این لینک ورود یک‌بارمصرف منقضی شده یا درخواست ورود فعالی وجود ندارد. لطفاً از داخل ربات بله دوباره دکمه ورود با کد تایید (OTP) را بزنید.</p>",
+                show_form=False,
+            )
+        step = "2fa" if self.userbot.pending_needs_2fa else "otp"
+        return self._render_otp_page(
+            title="🔐 تایید ورود حساب شخصی بله",
+            body_html="<p>کد تایید ارسال‌شده را بدون عبور از چت بله در کادر زیر وارد کنید تا سشن رمزنگاری و متصل شود.</p>",
+            token=token,
+            step=step,
+            show_form=True,
+        )
+
+    async def _handle_otp_post(self, request: web.Request) -> web.Response:
+        form = await request.post()
+        token = str(form.get("token") or "").strip()
+        step = str(form.get("step") or "otp").strip()
+
+        if not self.userbot.verify_web_otp_token(token):
+            return self._render_otp_page(
+                title="لینک منقضی یا نامعتبر",
+                body_html="<p>نشست ورود منقضی شده است. لطفاً دوباره از داخل ربات بله دکمه ورود با OTP را بزنید.</p>",
+                show_form=False,
+            )
+
+        if step == "2fa":
+            password = str(form.get("password") or "")
+            status, msg = await self.userbot.submit_2fa_password(password)
+        else:
+            code = str(form.get("code") or "")
+            status, msg = await self.userbot.submit_otp_code(code)
+
+        if status == "authenticated":
+            chat_id = self.userbot.web_otp_chat_id
+            if chat_id and self.on_web_auth_success:
+                asyncio.create_task(self.on_web_auth_success(chat_id, msg))
+            return self._render_otp_page(
+                title="✅ ورود با موفقیت انجام شد",
+                body_html="<p>حساب شخصی بله متصل و سشن به‌صورت رمزنگاری‌شده در Supabase ذخیره شد. می‌توانید این صفحه را ببندید و به ربات بله برگردید.</p>",
+                notice=msg,
+                is_error=False,
+                show_form=False,
+            )
+
+        if status == "need_password":
+            return self._render_otp_page(
+                title="🔑 رمز دو مرحله‌ای بله",
+                body_html="<p>کد تایید درست بود. اکنون رمز دو مرحله‌ای (2FA) حساب بله خود را وارد کنید:</p>",
+                token=token,
+                step="2fa",
+                show_form=True,
+                notice=msg,
+                is_error=False,
+            )
+
+        if status == "retry":
+            return self._render_otp_page(
+                title="🔐 تایید ورود حساب شخصی بله",
+                body_html="<p>لطفاً مقدار صحیح را دوباره وارد کنید:</p>",
+                token=token,
+                step=step,
+                show_form=True,
+                notice=msg,
+                is_error=True,
+            )
+
+        return self._render_otp_page(
+            title="❌ خطا در تایید ورود",
+            body_html="<p>لطفاً به ربات بله برگردید و دوباره دکمه ورود با کد تایید (OTP) را بزنید.</p>",
+            notice=msg,
+            is_error=True,
+            show_form=False,
+        )
 
     async def start(self) -> None:
         self._runner = web.AppRunner(self._app, access_log=None)
@@ -3422,7 +3652,12 @@ async def run_service() -> None:
     orchestrator = PipelineOrchestrator(settings, store, ai_engine, userbot)
     scheduler = AutomationScheduler(settings, store, userbot, orchestrator)
     control_bot = BaleControlBot(settings, store, userbot, orchestrator)
-    web_server = HealthWebServer(settings.port, store, userbot)
+    web_server = HealthWebServer(
+        settings.port,
+        store,
+        userbot,
+        on_web_auth_success=control_bot.notify_web_otp_success,
+    )
 
     await web_server.start()
 
