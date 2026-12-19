@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Tuple, TypeVar, get_args
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
@@ -41,6 +41,118 @@ from PIL import Image
 
 logger = logging.getLogger("bale_automation")
 T = TypeVar("T")
+
+
+_BALECLIENT_SCHEMA_SCANNED_MODULES: set[str] = set()
+
+
+def _annotation_contains_model(annotation: Any, target_models: set[type]) -> bool:
+    """Return True when a Pydantic annotation refers to one of target model classes."""
+    if any(annotation is model for model in target_models):
+        return True
+    if isinstance(annotation, str):
+        return any(model.__name__ in annotation for model in target_models)
+    try:
+        return any(_annotation_contains_model(arg, target_models) for arg in get_args(annotation))
+    except Exception:
+        return False
+
+
+def install_baleclient_schema_compatibility() -> int:
+    """Patch known Bale protobuf cardinality inconsistencies before parsing API responses.
+
+    Bale sometimes serializes a repeated protobuf field as one object instead of a list.
+    In baleclient, FullGroup.members (wire field 17) and Member.permissions (wire field 7)
+    are metadata not consumed by this bot. Some Bale responses return those fields as a
+    single mapping, which makes Pydantic reject the entire FullGroupResponse before this
+    bot can read the channel title/id. These fields are widened to Any while all fields
+    that drive bot behavior remain strictly validated by baleclient.
+
+    Dependent response models (for example FullGroupResponse) are rebuilt as well, so
+    their compiled Pydantic schemas use the updated nested model schema.
+    """
+    try:
+        from pydantic import BaseModel
+        from baleclient.types.full_group import FullGroup as BaleFullGroup
+        from baleclient.types.member import Member as BaleMember
+    except Exception as exc:
+        logger.debug("BaleClient compatibility patch unavailable: %s", exc)
+        return 0
+
+    patched_fields = 0
+    target_models: set[type] = {BaleFullGroup, BaleMember}
+
+    # Apply the child-model changes first, then rebuild FullGroup which contains Member.
+    for model, candidate_names, candidate_aliases in (
+        (BaleMember, {"permissions"}, {"7"}),
+        (BaleFullGroup, {"members", "available_reactions"}, {"17", "24"}),
+    ):
+        fields = getattr(model, "model_fields", {})
+        changed = False
+        for field_name, field in fields.items():
+            if field_name in candidate_names or getattr(field, "alias", None) in candidate_aliases:
+                if field.annotation is not Any:
+                    field.annotation = Any
+                    patched_fields += 1
+                    changed = True
+        if changed:
+            module = sys.modules.get(model.__module__)
+            namespace = vars(module) if module else {}
+            try:
+                model.model_rebuild(force=True, _types_namespace=namespace)
+            except Exception as exc:
+                logger.debug("Could not rebuild BaleClient model %s: %s", model.__name__, exc)
+
+    # Rebuild already-imported Pydantic response envelopes which directly or indirectly
+    # contain FullGroup/Member. Classes imported later will pick up the patched child model.
+    rebuilt: set[type] = set()
+    newly_loaded_modules = [
+        module for name, module in list(sys.modules.items())
+        if name.startswith("baleclient") and name not in _BALECLIENT_SCHEMA_SCANNED_MODULES
+    ]
+    for _pass in range(2):
+        for module in newly_loaded_modules:
+            module_name = getattr(module, "__name__", "")
+            if not module_name.startswith("baleclient"):
+                continue
+            try:
+                module_values = vars(module)
+            except Exception:
+                continue
+            for candidate in list(module_values.values()):
+                if not isinstance(candidate, type) or candidate in target_models or candidate in rebuilt:
+                    continue
+                if not callable(getattr(candidate, "model_rebuild", None)):
+                    continue
+                fields = getattr(candidate, "model_fields", None)
+                if not isinstance(fields, dict):
+                    continue
+                depends_on_patch = any(
+                    _annotation_contains_model(getattr(field, "annotation", None), target_models)
+                    for field in fields.values()
+                )
+                if not depends_on_patch:
+                    continue
+                try:
+                    candidate.model_rebuild(force=True, _types_namespace=module_values)
+                    rebuilt.add(candidate)
+                except Exception as exc:
+                    logger.debug("Could not rebuild dependent BaleClient model %s: %s", candidate.__name__, exc)
+    _BALECLIENT_SCHEMA_SCANNED_MODULES.update(
+        getattr(module, "__name__", "") for module in newly_loaded_modules
+    )
+
+    if patched_fields or rebuilt:
+        logger.info(
+            "Installed BaleClient response compatibility: %d field(s) widened, %d response model(s) rebuilt",
+            patched_fields,
+            len(rebuilt),
+        )
+    return patched_fields + len(rebuilt)
+
+
+# Install early; _ensure_ready() calls it again to catch response models imported lazily.
+install_baleclient_schema_compatibility()
 
 
 # ==============================================================================
@@ -231,6 +343,77 @@ def chunk_message(text: str, max_length: int = 3900) -> List[str]:
     if any(len(part) > max_length for part in chunks):
         raise RuntimeError("Internal message chunking error")
     return chunks or [""]
+
+
+
+def coerce_string_list(value: Any, *, limit: int = 100) -> List[str]:
+    """Normalize AI/API singleton, list, and numeric-keyed mapping values to strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, dict):
+        if any(key in value for key in ("items", "values", "candidates", "search_keywords")):
+            nested = next(value[key] for key in ("items", "values", "candidates", "search_keywords") if key in value)
+            return coerce_string_list(nested, limit=limit)
+        if value and all(str(key).isdigit() for key in value):
+            values = list(value.values())
+        else:
+            values = [value]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        values = [value]
+
+    result: List[str] = []
+    seen: set[str] = set()
+    for item in values:
+        if isinstance(item, dict):
+            item = item.get("value") or item.get("keyword") or item.get("name") or item.get("username") or ""
+        clean = str(item or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            result.append(clean)
+        if len(result) >= max(1, limit):
+            break
+    return result
+
+
+def normalize_post_records(value: Any, *, limit: int = 20) -> List[Dict[str, str]]:
+    """Normalize AI post output whether it is a list, one post, or keyed mapping."""
+    if isinstance(value, dict):
+        if "posts" in value:
+            value = value.get("posts")
+        elif "items" in value:
+            value = value.get("items")
+        elif "body" in value or "text" in value:
+            value = [value]
+        elif value and all(str(key).isdigit() for key in value):
+            value = list(value.values())
+        else:
+            value = []
+    elif isinstance(value, str):
+        value = [value]
+
+    if not isinstance(value, (list, tuple)):
+        return []
+
+    normalized: List[Dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        body = str(item.get("body") or item.get("text") or item.get("content") or "").strip()
+        if not body:
+            continue
+        normalized.append({
+            "title": str(item.get("title") or "").strip(),
+            "body": body,
+            "supplementary_media_url": str(item.get("supplementary_media_url") or item.get("media_url") or "").strip(),
+            "reference_note": str(item.get("reference_note") or item.get("source_note") or "").strip(),
+        })
+        if len(normalized) >= max(1, limit):
+            break
+    return normalized
 
 
 # ==============================================================================
@@ -1224,41 +1407,32 @@ class AIEngine:
         resp = await self.generate_with_failover(
             system_prompt, user_prompt, prefer_search=True, temperature=0.75, max_tokens=1650
         )
+        parsed: Dict[str, Any] = {}
         try:
-            parsed = self.extract_json_object(resp.text)
-            posts = parsed.get("posts") or []
-            if isinstance(posts, list) and posts:
-                return [
-                    {
-                        "title": str(item.get("title", "") or "").strip(),
-                        "body": str(item.get("body", "") or "").strip(),
-                        "supplementary_media_url": str(item.get("supplementary_media_url", "") or "").strip(),
-                        "reference_note": str(item.get("reference_note", "") or "").strip(),
-                    }
-                    for item in posts
-                    if isinstance(item, dict) and str(item.get("body", "") or "").strip()
-                ][:max(1, int(post_count))]
+            candidate = self.extract_json_object(resp.text)
+            if isinstance(candidate, dict):
+                parsed = candidate
         except Exception:
-            repair_resp = await self.generate_with_failover(
-                "فقط متن را به JSON {ideas_summary, posts:[{title, body, supplementary_media_url, reference_note}]} تبدیل کن.",
-                resp.text[:3500],
-                prefer_search=False,
-                temperature=0.2,
-                max_tokens=1200,
-            )
-            parsed = self.extract_json_object(repair_resp.text)
-            posts = parsed.get("posts") or []
-            return [
-                {
-                    "title": str(item.get("title", "") or "").strip(),
-                    "body": str(item.get("body", "") or "").strip(),
-                    "supplementary_media_url": str(item.get("supplementary_media_url", "") or "").strip(),
-                    "reference_note": str(item.get("reference_note", "") or "").strip(),
-                }
-                for item in posts
-                if isinstance(item, dict) and str(item.get("body", "") or "").strip()
-            ][:max(1, int(post_count))]
-        return []
+            logger.warning("Feature 1 AI response was not valid JSON; attempting one repair pass")
+
+        posts = normalize_post_records(parsed.get("posts"), limit=post_count)
+        if posts:
+            return posts
+
+        repair_resp = await self.generate_with_failover(
+            "فقط متن را به JSON {ideas_summary, posts:[{title, body, supplementary_media_url, reference_note}]} تبدیل کن.",
+            resp.text[:3500],
+            prefer_search=False,
+            temperature=0.2,
+            max_tokens=1200,
+        )
+        try:
+            repaired = self.extract_json_object(repair_resp.text)
+        except Exception as exc:
+            raise AIEngineError(f"Feature 1 AI output could not be normalized after repair: {exc}") from exc
+        if not isinstance(repaired, dict):
+            return []
+        return normalize_post_records(repaired.get("posts"), limit=post_count)
 
     async def infer_channel_niche(
         self,
@@ -1275,7 +1449,15 @@ class AIEngine:
         resp = await self.generate_with_failover(
             system_prompt, user_prompt, prefer_search=False, temperature=0.3, max_tokens=450
         )
-        return self.extract_json_object(resp.text)
+        parsed = self.extract_json_object(resp.text)
+        if not isinstance(parsed, dict):
+            raise AIEngineError("Gemini/AI returned an invalid channel-niche structure")
+        parsed["niche_title"] = str(parsed.get("niche_title") or channel_title or "عمومی").strip()
+        parsed["niche_description"] = str(parsed.get("niche_description") or "").strip()
+        parsed["search_keywords"] = coerce_string_list(
+            parsed.get("search_keywords"), limit=10
+        ) or [parsed["niche_title"]]
+        return parsed
 
     async def discover_competitor_candidates_via_web(
         self,
@@ -1283,7 +1465,7 @@ class AIEngine:
         keywords: List[str],
         exclude_username: str = "",
     ) -> List[str]:
-        kw_str = "، ".join(keywords[:5])
+        kw_str = "، ".join(coerce_string_list(keywords, limit=5))
         system_prompt = "پژوهشگر کانال‌های پیام‌رسان بله (ble.ir) هستی. با جست‌وجوی وب آیدی/لینک کانال‌های هم‌حوزه را فقط به صورت JSON برگردان."
         user_prompt = (
             f"حوزه: {niche_title} | کلیدواژه: {kw_str} | حذف خودی: {exclude_username}\n"
@@ -1296,13 +1478,11 @@ class AIEngine:
         candidates: List[str] = []
         try:
             parsed = self.extract_json_object(resp.text)
-            for item in parsed.get("candidates") or []:
-                if isinstance(item, str) and item.strip():
-                    candidates.append(item.strip())
+            candidates.extend(coerce_string_list(parsed.get("candidates"), limit=30))
         except Exception:
             pass
 
-        raw_pool = resp.text + "\n" + "\n".join(resp.grounded_urls)
+        raw_pool = str(resp.text or "") + "\n" + "\n".join(coerce_string_list(resp.grounded_urls, limit=30))
         for match in re.findall(r"(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]{3,64})", raw_pool, re.IGNORECASE):
             if match.lower() not in ("join", "login", "web"):
                 candidates.append(f"@{match}")
@@ -1342,7 +1522,7 @@ class AIEngine:
             system_prompt, user_prompt, prefer_search=True, temperature=0.7, max_tokens=1400
         )
         try:
-            return self.extract_json_object(resp.text)
+            parsed = self.extract_json_object(resp.text)
         except Exception:
             repair = await self.generate_with_failover(
                 "به JSON {trend_analysis, posts:[{title, body, supplementary_media_url}]} تبدیل کن.",
@@ -1351,11 +1531,18 @@ class AIEngine:
                 temperature=0.2,
                 max_tokens=1000,
             )
-            return self.extract_json_object(repair.text)
+            parsed = self.extract_json_object(repair.text)
+
+        if not isinstance(parsed, dict):
+            return {"trend_analysis": "", "posts": []}
+        parsed["trend_analysis"] = str(parsed.get("trend_analysis") or "").strip()
+        parsed["posts"] = normalize_post_records(parsed.get("posts"), limit=post_count)
+        return parsed
 
 
 # ==============================================================================
 # 6. Personal Bale Account Engine (Engine B via Foad-KhAb/baleclient)
+# Includes runtime compatibility for singleton protobuf list fields in BaleClient responses.
 # ==============================================================================
 @dataclass
 class PendingAuthState:
@@ -1822,6 +2009,9 @@ class BaleUserbotManager:
                 await self.store.delete_session(target_phone)
 
     async def _ensure_ready(self) -> Client:
+        # Some Bale response models are loaded lazily by the client. Re-scan and rebuild
+        # dependent schemas immediately before the first network request.
+        install_baleclient_schema_compatibility()
         if not self.is_authenticated or self._client is None:
             restored = await self.restore_from_supabase()
             if not restored:
@@ -2338,11 +2528,24 @@ class PipelineOrchestrator:
 
     @staticmethod
     def _extract_message_text(msg: Any) -> str:
-        if getattr(msg, "text", None):
-            return msg.text.strip()
+        raw_text = getattr(msg, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip():
+            return raw_text.strip()
+        if isinstance(raw_text, dict):
+            raw_text = raw_text.get("text") or raw_text.get("content") or raw_text.get("1")
+            if isinstance(raw_text, str) and raw_text.strip():
+                return raw_text.strip()
+
         doc = getattr(msg, "document", None)
-        if doc and getattr(doc, "caption", None) and getattr(doc.caption, "content", None):
-            return str(doc.caption.content).strip()
+        caption = getattr(doc, "caption", None) if doc is not None else None
+        caption_content = getattr(caption, "content", None) if caption is not None else None
+        if caption_content is None and isinstance(caption, dict):
+            caption_content = caption.get("content") or caption.get("text") or caption.get("1")
+        if isinstance(caption_content, str):
+            return caption_content.strip()
+        if isinstance(caption_content, dict):
+            nested = caption_content.get("text") or caption_content.get("content") or caption_content.get("1")
+            return str(nested or "").strip()
         return ""
 
     async def _ensure_target_channel_id(self, settings_row: Dict[str, Any]) -> int:
@@ -2363,6 +2566,10 @@ class PipelineOrchestrator:
         posts: List[Dict[str, str]],
         notes: str = "",
     ) -> int:
+        posts = normalize_post_records(posts, limit=50)
+        if not posts:
+            logger.warning("No valid post records produced for pipeline %s; nothing was queued", pipeline)
+            return 0
         async with self._lock_schedule:
             now = datetime.now(timezone.utc)
             latest = await self.store.get_latest_pending_schedule()
@@ -2439,7 +2646,7 @@ class PipelineOrchestrator:
                                 snippets.append(f"[{ch.get('channel_title') or ch['channel_ref']}]: {txt[:1000]}")
                                 to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
                     except Exception as ch_exc:
-                        await self.store.add_log("WARNING", "feature1", f"خطا در خواندن کانال الهام {ch['channel_ref']}", str(ch_exc))
+                        await self.store.add_log("WARNING", "feature1", f"خطا در خواندن کانال الهام {ch.get('channel_ref', 'شناسه نامشخص')}", str(ch_exc))
 
                 if not snippets:
                     msg = "پست جدیدی در کانال‌های الهام برای تحلیل یافت نشد."
@@ -2528,7 +2735,7 @@ class PipelineOrchestrator:
                                 continue
 
                             raw_text = self._extract_message_text(m)
-                            has_media = m.document is not None
+                            has_media = getattr(m, "document", None) is not None
                             if not raw_text and not has_media:
                                 await self.store.mark_post_processed("feature2", cid, m.message_id, m.date)
                                 continue
@@ -2563,7 +2770,7 @@ class PipelineOrchestrator:
                             await asyncio.sleep(delay)
 
                     except Exception as ch_exc:
-                        await self.store.add_log("ERROR", "feature2", f"خطا در کپی از کانال {ch['channel_ref']}", str(ch_exc))
+                        await self.store.add_log("ERROR", "feature2", f"خطا در کپی از کانال {ch.get('channel_ref', 'شناسه نامشخص')}", str(ch_exc))
 
                 status = (
                     f"موفق: {published_count} پست کپی و پاک‌سازی شد "
@@ -2603,8 +2810,10 @@ class PipelineOrchestrator:
                 niche_data = await self.ai.infer_channel_niche(
                     channel_title=info.title, channel_about=info.about, recent_posts=sample_texts
                 )
+                if not isinstance(niche_data, dict):
+                    niche_data = {}
                 niche_title = str(niche_data.get("niche_title") or cfg.get("detected_niche") or info.title).strip()
-                keywords = [str(k) for k in (niche_data.get("search_keywords") or [niche_title]) if k]
+                keywords = coerce_string_list(niche_data.get("search_keywords"), limit=10) or [niche_title]
                 await self.store.update_settings(detected_niche=niche_title, target_channel_title=info.title)
 
                 candidates = await self.ai.discover_competitor_candidates_via_web(
@@ -2612,6 +2821,7 @@ class PipelineOrchestrator:
                     keywords=keywords,
                     exclude_username=info.username or cfg.get("my_channel_tag") or "",
                 )
+                candidates = coerce_string_list(candidates, limit=30)
 
                 verified_new = 0
                 for cand in candidates:
@@ -2652,7 +2862,7 @@ class PipelineOrchestrator:
                                 comp_snippets.append(f"[{comp.get('channel_title') or comp['channel_ref']}]: {txt[:800]}")
                                 to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
                     except Exception as exc:
-                        logger.debug("Skipping unreadable competitor %s: %s", comp["channel_ref"], exc)
+                        logger.debug("Skipping unreadable competitor %s: %s", comp.get("channel_ref", "شناسه نامشخص"), exc)
 
                 enqueued = 0
                 if comp_snippets:
@@ -2663,7 +2873,9 @@ class PipelineOrchestrator:
                         channel_tag=normalize_channel_tag(cfg.get("my_channel_tag") or info.username),
                         post_count=2,
                     )
-                    posts = comp_result.get("posts") or []
+                    if not isinstance(comp_result, dict):
+                        comp_result = {}
+                    posts = normalize_post_records(comp_result.get("posts"), limit=2)
                     enqueued = await self._schedule_posts_with_spacing(
                         pipeline="feature3",
                         target_channel_id=target_id,
