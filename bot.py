@@ -4809,10 +4809,12 @@ class V2AutonomySuite:
         self._last_health_at: Optional[datetime] = None
         self._last_discovery_at: Optional[datetime] = None
         self.enabled = False
+        self.last_bootstrap_error = ""
         self.enqueue_lock = asyncio.Lock()
 
     async def bootstrap(self) -> bool:
         """Check V2 migration tables without modifying or resetting existing credentials/sessions."""
+        self.last_bootstrap_error = ""
         try:
             for table in (
                 "bale_bot_source_state", "bale_bot_content_fingerprints", "bale_bot_analytics_snapshots",
@@ -4859,7 +4861,12 @@ class V2AutonomySuite:
             return True
         except Exception as exc:
             self.enabled = False
-            logger.error("V2 migration is missing or incomplete. Apply migration_v2.sql before enabling V2 features: %s", exc)
+            self.last_bootstrap_error = f"{type(exc).__name__}: {exc}"
+            logger.exception(
+                "V2 bootstrap failed. Check the exact missing table/column/RPC permission, reload the PostgREST schema cache, "
+                "and restart the Render service. Details: %s",
+                self.last_bootstrap_error,
+            )
             return False
 
     async def filter_after_baseline(self, feature_type: str, source_channel_id: int, messages: List[Any]) -> List[Any]:
@@ -6086,7 +6093,13 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
         return
     suite = getattr(self, "v2_suite", None)
     if suite is None or not getattr(suite, "enabled", False):
-        await self.send_text(chat_id, "لایهٔ نسخهٔ ۲ آماده نیست؛ ابتدا migration_v2.sql را در Supabase اجرا کنید.")
+        detail = getattr(suite, "last_bootstrap_error", "") if suite is not None else "نمونهٔ V2 ساخته نشده است."
+        detail_text = f"\nجزئیات بررسی هنگام راه‌اندازی: `{detail[:900]}`" if detail else ""
+        await self.send_text(
+            chat_id,
+            "لایهٔ نسخهٔ ۲ آماده نیست. پس از اجرای migration_v2_fixed.sql، کش اسکیمای Supabase را تازه‌سازی و سرویس Render را Restart کنید."
+            + detail_text,
+        )
         return
     if data == "v2:autopilot":
         new_value = not bool(cfg.get("autopilot_enabled", True))
@@ -6344,7 +6357,13 @@ async def _v2_handle_callback_extended(self, cb: Dict[str, Any]) -> None:
         return
     suite = getattr(self, "v2_suite", None)
     if suite is None or not getattr(suite, "enabled", False):
-        await self.send_text(chat_id, "لایهٔ نسخهٔ ۲ آماده نیست؛ ابتدا migration_v2.sql را اجرا کنید.")
+        detail = getattr(suite, "last_bootstrap_error", "") if suite is not None else "نمونهٔ V2 ساخته نشده است."
+        detail_text = f"\nجزئیات بررسی هنگام راه‌اندازی: `{detail[:900]}`" if detail else ""
+        await self.send_text(
+            chat_id,
+            "لایهٔ نسخهٔ ۲ آماده نیست. پس از اجرای migration_v2_fixed.sql، کش اسکیمای Supabase را تازه‌سازی و سرویس Render را Restart کنید."
+            + detail_text,
+        )
         return
     if data == "v2:channels_noop":
         return
@@ -6450,7 +6469,10 @@ async def run_service() -> None:
         await store.start()
         v2_ready = await v2_suite.bootstrap()
         if not v2_ready:
-            logger.warning("V2 automation remains unavailable until migration_v2.sql is applied; v1 session data is untouched.")
+            logger.warning(
+                "V2 automation is disabled; V1 session data is untouched. Bootstrap detail: %s",
+                v2_suite.last_bootstrap_error or "unknown",
+            )
         recovered_queue = await store.recover_interrupted_queue_items()
         if recovered_queue:
             logger.warning("Quarantined %d interrupted publish item(s) with uncertain delivery state; manual review prevents duplicates", recovered_queue)
