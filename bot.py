@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import html
 import json
 import logging
@@ -14,6 +15,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sys
 import tempfile
 import uuid
@@ -22,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Tuple, TypeVar
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 from aiohttp import web
@@ -71,7 +73,7 @@ def clean_otp_code(raw_code: str) -> str:
     stripped = re.sub(r"[\s\-_*#./\u200b-\u200f\u202a-\u202e\ufeff]+", "", translated)
     if stripped.isdigit():
         return stripped
-    match = re.search(r"\d{4,8}", translated)
+    match = re.search(r"\d{4,8}", stripped)
     if match:
         return match.group(0)
     return stripped
@@ -200,21 +202,35 @@ def compute_content_hash(text: str) -> str:
 
 
 def chunk_message(text: str, max_length: int = 3900) -> List[str]:
-    """Split long Persian text safely under Bale's 4096-char limit."""
+    """Split text into chunks no longer than max_length, preferring natural boundaries."""
+    if max_length < 1:
+        raise ValueError("max_length must be greater than zero")
+    text = str(text or "")
     if len(text) <= max_length:
         return [text]
+
     chunks: List[str] = []
     remaining = text
     while remaining:
         if len(remaining) <= max_length:
             chunks.append(remaining)
             break
-        split_at = remaining.rfind("\n", 0, max_length)
-        if split_at < max_length // 2:
+
+        newline_at = remaining.rfind("\n", 0, max_length)
+        space_at = remaining.rfind(" ", 0, max_length)
+        split_at = max(newline_at, space_at)
+        if split_at <= 0 or split_at < max(1, max_length // 3):
             split_at = max_length
-        chunks.append(remaining[:split_at].rstrip())
+
+        part = remaining[:split_at].rstrip()
+        if part:
+            chunks.append(part)
         remaining = remaining[split_at:].lstrip()
-    return chunks
+
+    # Defensive invariant: no part can exceed the requested transport limit.
+    if any(len(part) > max_length for part in chunks):
+        raise RuntimeError("Internal message chunking error")
+    return chunks or [""]
 
 
 # ==============================================================================
@@ -296,8 +312,25 @@ def load_settings() -> Settings:
             "At least one AI API key must be set (GEMINI_API_KEY, FREEMODEL_API_KEY, GROQ_API_KEY, or MISTRAL_API_KEY)."
         )
 
+    configured_port = int(_optional_int_env("PORT", 3000) or 3000)
+    if not 1 <= configured_port <= 65535:
+        raise ConfigurationError("PORT must be between 1 and 65535")
+
+    public_base_url = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL") or "").strip().rstrip("/")
+    if public_base_url:
+        parsed_public_url = urlsplit(public_base_url)
+        if (
+            parsed_public_url.scheme.lower() != "https"
+            or not parsed_public_url.netloc
+            or parsed_public_url.username
+            or parsed_public_url.password
+            or parsed_public_url.query
+            or parsed_public_url.fragment
+        ):
+            raise ConfigurationError("RENDER_EXTERNAL_URL / APP_URL must be a clean HTTPS base URL")
+
     return Settings(
-        port=int(_optional_int_env("PORT", 3000) or 3000),
+        port=configured_port,
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         bale_bot_token=_require_env("BALE_BOT_TOKEN"),
         env_admin_user_id=_optional_int_env("ADMIN_USER_ID", None),
@@ -320,8 +353,8 @@ def load_settings() -> Settings:
         feature2_interval_minutes=max(10, int(_optional_int_env("FEATURE2_INTERVAL_MINUTES", 60) or 60)),
         feature3_interval_minutes=max(30, int(_optional_int_env("FEATURE3_INTERVAL_MINUTES", 360) or 360)),
         post_spacing_seconds=max(60, int(_optional_int_env("POST_SPACING_SECONDS", 1200) or 1200)),
-        max_media_mb=max(1, int(_optional_int_env("MAX_MEDIA_MB", 45) or 45)),
-        public_base_url=(os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL") or "").strip().rstrip("/"),
+        max_media_mb=min(100, max(1, int(_optional_int_env("MAX_MEDIA_MB", 45) or 45))),
+        public_base_url=public_base_url,
     )
 
 
@@ -371,9 +404,11 @@ class SessionVault:
             envelope = json.loads(encrypted_blob)
             if envelope.get("v") != cls.VERSION:
                 raise SessionDecryptionError("Unsupported session vault version.")
-            salt = base64.b64decode(envelope["salt"])
-            nonce = base64.b64decode(envelope["nonce"])
-            ciphertext = base64.b64decode(envelope["ct"])
+            salt = base64.b64decode(envelope["salt"], validate=True)
+            nonce = base64.b64decode(envelope["nonce"], validate=True)
+            ciphertext = base64.b64decode(envelope["ct"], validate=True)
+            if len(salt) != 16 or len(nonce) != 12 or len(ciphertext) < 16:
+                raise ValueError("Invalid encrypted session envelope")
             aesgcm = AESGCM(cls._derive_key(password, salt))
             aad = f"bale-session-v{cls.VERSION}:{phone_number}".encode("utf-8")
             return aesgcm.decrypt(nonce, ciphertext, aad)
@@ -382,6 +417,8 @@ class SessionVault:
 
     @classmethod
     def hash_password(cls, password: str) -> str:
+        if not password:
+            raise ValueError("Password cannot be empty")
         salt = os.urandom(16)
         digest = cls._derive_key(password, salt)
         return f"{base64.b64encode(salt).decode('ascii')}${base64.b64encode(digest).decode('ascii')}"
@@ -390,8 +427,10 @@ class SessionVault:
     def verify_password_hash(cls, input_password: str, stored_hash: str) -> bool:
         try:
             salt_b64, digest_b64 = stored_hash.split("$", 1)
-            salt = base64.b64decode(salt_b64)
-            expected = base64.b64decode(digest_b64)
+            salt = base64.b64decode(salt_b64, validate=True)
+            expected = base64.b64decode(digest_b64, validate=True)
+            if len(salt) != 16 or len(expected) != 32:
+                return False
             return hmac.compare_digest(cls._derive_key(input_password, salt), expected)
         except Exception:
             return False
@@ -418,8 +457,10 @@ class SessionVault:
     def unseal_password_for_recovery(cls, sealed_blob: str, bot_token: str) -> str:
         try:
             data = json.loads(sealed_blob)
-            nonce = base64.b64decode(data["n"])
-            ct = base64.b64decode(data["c"])
+            nonce = base64.b64decode(data["n"], validate=True)
+            ct = base64.b64decode(data["c"], validate=True)
+            if len(nonce) != 12 or len(ct) < 16:
+                raise ValueError("Invalid recovery envelope")
             aesgcm = AESGCM(cls._recovery_key(bot_token))
             return aesgcm.decrypt(nonce, ct, b"bale-vault-recovery").decode("utf-8")
         except Exception as exc:
@@ -468,6 +509,7 @@ class SupabaseStore:
             "Accept": "application/json",
         }
         self._client: Optional[httpx.AsyncClient] = None
+        self._copy_counter_lock = asyncio.Lock()
 
     async def start(self) -> None:
         if self._client is None or self._client.is_closed:
@@ -507,14 +549,23 @@ class SupabaseStore:
                     json=json_body,
                     headers=headers,
                 )
-                if resp.status_code >= 500 and attempt < retries:
-                    await asyncio.sleep(0.75 * (2 ** (attempt - 1)))
-                    continue
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    if attempt < retries:
+                        retry_after = resp.headers.get("Retry-After", "")
+                        try:
+                            delay = min(30.0, max(0.5, float(retry_after))) if retry_after else 0.75 * (2 ** (attempt - 1))
+                        except ValueError:
+                            delay = 0.75 * (2 ** (attempt - 1))
+                        await asyncio.sleep(delay)
+                        continue
                 if resp.status_code >= 400:
                     raise SupabaseError(f"Supabase {method} {path} failed ({resp.status_code}): {resp.text[:400]}")
                 if not resp.text or resp.status_code == 204:
                     return None
-                return resp.json()
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    raise SupabaseError(f"Supabase {method} {path} returned invalid JSON") from exc
             except (httpx.RequestError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 if attempt < retries:
@@ -555,11 +606,20 @@ class SupabaseStore:
         )
         return rows[0] if rows else await self.get_settings()
 
-    async def increment_copy_counter(self) -> int:
+    async def get_copy_counter(self) -> int:
         settings = await self.get_settings()
-        new_val = int(settings.get("copy_counter", 0)) + 1
-        await self.update_settings(copy_counter=new_val)
-        return new_val
+        try:
+            return max(0, int(settings.get("copy_counter", 0) or 0))
+        except (TypeError, ValueError):
+            logger.warning("Invalid copy_counter in Supabase; treating it as zero")
+            return 0
+
+    async def increment_copy_counter(self) -> int:
+        # Process-local serialization prevents lost increments between concurrent tasks.
+        async with self._copy_counter_lock:
+            new_val = await self.get_copy_counter() + 1
+            await self.update_settings(copy_counter=new_val)
+            return new_val
 
     async def get_session(self, phone_number: str) -> Optional[Dict[str, Any]]:
         rows = await self._request(
@@ -741,6 +801,22 @@ class SupabaseStore:
 
     async def update_queue_item(self, item_id: str, **fields: Any) -> None:
         await self._request("PATCH", "/bale_bot_publish_queue", params={"id": f"eq.{item_id}"}, json_body=fields)
+
+    async def recover_interrupted_queue_items(self) -> int:
+        """Return unfinished publishing rows to pending after a single-worker restart."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows = await self._request(
+            "PATCH",
+            "/bale_bot_publish_queue",
+            params={"status": "eq.publishing", "select": "id"},
+            json_body={
+                "status": "pending",
+                "scheduled_for": now_iso,
+                "error_message": "بازیابی خودکار پس از توقف ناگهانی سرویس",
+            },
+            extra_headers={"Prefer": "return=representation"},
+        )
+        return len(rows or [])
 
     async def add_log(self, level: str, component: str, message: str, details: str = "") -> None:
         lvl = level.upper()
@@ -1050,6 +1126,19 @@ class AIEngine:
                 ("mistral", lambda: self._call_mistral(system_prompt, user_prompt, use_search=False, temperature=temperature, max_tokens=max_tokens)),
             ]
 
+        configured = {
+            "gemini": bool(self.settings.gemini_api_key),
+            "gemini_search": bool(self.settings.gemini_api_key),
+            "freemodel": bool(self.settings.freemodel_api_key),
+            "groq": bool(self.settings.groq_api_key),
+            "groq_search": bool(self.settings.groq_api_key),
+            "mistral": bool(self.settings.mistral_api_key),
+            "mistral_search": bool(self.settings.mistral_api_key),
+        }
+        order = [(name, caller) for name, caller in order if configured.get(name, True)]
+        if not order:
+            raise AIEngineError("No configured AI provider is available")
+
         errors: List[str] = []
         for name, caller in order:
             for attempt in range(1, 3):
@@ -1063,16 +1152,35 @@ class AIEngine:
 
     @staticmethod
     def extract_json_object(raw_text: str) -> Dict[str, Any]:
-        cleaned = raw_text.strip()
-        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL | re.IGNORECASE)
-        if fenced:
-            cleaned = fenced.group(1)
-        else:
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                cleaned = cleaned[start : end + 1]
-        return json.loads(cleaned)
+        """Extract the first valid JSON object, including nested objects and quoted braces."""
+        cleaned = (raw_text or "").strip()
+        decoder = json.JSONDecoder()
+
+        # Prefer an explicitly fenced JSON block, but still decode it structurally.
+        fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+        candidates = [fenced.group(1)] if fenced else []
+        candidates.append(cleaned)
+
+        for candidate in candidates:
+            candidate = candidate.strip()
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            for index, char in enumerate(candidate):
+                if char != "{":
+                    continue
+                try:
+                    parsed, _ = decoder.raw_decode(candidate[index:])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+
+        raise ValueError("No valid JSON object found in model response")
 
     @staticmethod
     def _compact_snippets(snippets: List[str], *, max_items: int, max_chars_each: int) -> str:
@@ -1122,14 +1230,14 @@ class AIEngine:
             if isinstance(posts, list) and posts:
                 return [
                     {
-                        "title": str(p.get("title", "")).strip(),
-                        "body": str(p.get("body", "")).strip(),
-                        "supplementary_media_url": str(p.get("supplementary_media_url", "")).strip(),
-                        "reference_note": str(p.get("reference_note", "")).strip(),
+                        "title": str(item.get("title", "") or "").strip(),
+                        "body": str(item.get("body", "") or "").strip(),
+                        "supplementary_media_url": str(item.get("supplementary_media_url", "") or "").strip(),
+                        "reference_note": str(item.get("reference_note", "") or "").strip(),
                     }
-                    for p in posts
-                    if str(p.get("body", "")).strip()
-                ]
+                    for item in posts
+                    if isinstance(item, dict) and str(item.get("body", "") or "").strip()
+                ][:max(1, int(post_count))]
         except Exception:
             repair_resp = await self.generate_with_failover(
                 "فقط متن را به JSON {ideas_summary, posts:[{title, body, supplementary_media_url, reference_note}]} تبدیل کن.",
@@ -1142,14 +1250,14 @@ class AIEngine:
             posts = parsed.get("posts") or []
             return [
                 {
-                    "title": str(p.get("title", "")).strip(),
-                    "body": str(p.get("body", "")).strip(),
-                    "supplementary_media_url": str(p.get("supplementary_media_url", "")).strip(),
-                    "reference_note": str(p.get("reference_note", "")).strip(),
+                    "title": str(item.get("title", "") or "").strip(),
+                    "body": str(item.get("body", "") or "").strip(),
+                    "supplementary_media_url": str(item.get("supplementary_media_url", "") or "").strip(),
+                    "reference_note": str(item.get("reference_note", "") or "").strip(),
                 }
-                for p in posts
-                if str(p.get("body", "")).strip()
-            ]
+                for item in posts
+                if isinstance(item, dict) and str(item.get("body", "") or "").strip()
+            ][:max(1, int(post_count))]
         return []
 
     async def infer_channel_niche(
@@ -1283,20 +1391,27 @@ class BaleUserbotManager:
         self._connected = False
         self._web_otp_token: Optional[str] = None
         self._web_otp_chat_id: Optional[int] = None
+        self._web_otp_expires_at: Optional[datetime] = None
 
     def issue_web_otp_token(self, chat_id: int) -> str:
-        token = secrets.token_urlsafe(24)
+        token = secrets.token_urlsafe(32)
         self._web_otp_token = token
         self._web_otp_chat_id = chat_id
+        self._web_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
         return token
 
     def verify_web_otp_token(self, token: str) -> bool:
         if not token or not self._web_otp_token or self._pending_auth is None:
             return False
+        if self._web_otp_expires_at is None or datetime.now(timezone.utc) >= self._web_otp_expires_at:
+            self.clear_web_otp_token()
+            return False
         return hmac.compare_digest(token.strip(), self._web_otp_token)
 
     def clear_web_otp_token(self) -> None:
         self._web_otp_token = None
+        self._web_otp_chat_id = None
+        self._web_otp_expires_at = None
 
     @property
     def has_pending_auth(self) -> bool:
@@ -1384,21 +1499,34 @@ class BaleUserbotManager:
             await self._stop_client_locked()
             self._active_phone = phone
             session_path = self._session_file_for(phone)
-            session_path.write_bytes(raw_bytes)
-            client = Client(session_file=session_path, show_update_errors=False)
-            if getattr(client, "_me", None) is None:
-                logger.warning("Decrypted session file did not contain valid Bale auth data.")
-                return False
+            try:
+                session_path.write_bytes(raw_bytes)
+                client = Client(session_file=session_path, show_update_errors=False)
+                if getattr(client, "_me", None) is None:
+                    logger.warning("Decrypted session file did not contain valid Bale auth data.")
+                    session_path.unlink(missing_ok=True)
+                    return False
 
-            self._client = client
-            await client.start(run_in_background=True, signal_handling=False)
-            await asyncio.sleep(1.5)
-            self._connected = True
-            logger.info("Bale Userbot restored silently from Supabase: %s", self.account_summary)
-            await self.store.add_log(
-                "INFO", "userbot", "بازیابی خودکار سشن یوزربات از Supabase با موفقیت انجام شد.", self.account_summary
-            )
-            return True
+                self._client = client
+                await client.start(run_in_background=True, signal_handling=False)
+                await asyncio.sleep(1.5)
+                if not self.is_connected:
+                    logger.warning("Bale session was parsed but its connection did not become active.")
+                    await self._stop_client_locked()
+                    return False
+
+                self._connected = True
+                logger.info("Bale Userbot restored silently from Supabase: %s", self.account_summary)
+                await self.store.add_log(
+                    "INFO", "userbot", "بازیابی خودکار سشن یوزربات از Supabase با موفقیت انجام شد.", self.account_summary
+                )
+                return True
+            except Exception as exc:
+                logger.exception("Could not restore Bale session from Supabase")
+                await self._stop_client_locked()
+                session_path.unlink(missing_ok=True)
+                await self.store.add_log("ERROR", "userbot", "اتصال سشن ذخیره‌شده بله ناموفق بود", str(exc))
+                return False
 
     async def persist_current_session(self) -> None:
         if not self._client:
@@ -1435,10 +1563,9 @@ class BaleUserbotManager:
                 if self._client and self.is_authenticated:
                     try:
                         await self._client.sign_out(delete_session=True)
-                    except Exception:
-                        await self._stop_client_locked()
-                else:
-                    await self._stop_client_locked()
+                    except Exception as exc:
+                        logger.debug("Bale sign-out failed while changing phone; force-stopping client: %s", exc)
+                await self._stop_client_locked()
                 if old_phone:
                     self._session_file_for(old_phone).unlink(missing_ok=True)
                     await self.store.delete_session(old_phone)
@@ -1482,6 +1609,8 @@ class BaleUserbotManager:
             except Exception as exc:
                 logger.debug("Ignoring error stopping previous baleclient instance: %s", exc)
             self._client = None
+        self._pending_auth = None
+        self.clear_web_otp_token()
         self._connected = False
 
     async def shutdown(self) -> None:
@@ -1522,11 +1651,18 @@ class BaleUserbotManager:
                 device_title="Chrome_138.0.0.0, Windows",
                 send_code_type=SendCodeType.DEFAULT,
             )
-            resp = await client.session.post(call)
+            try:
+                resp = await client.session.post(call)
+            except Exception as exc:
+                await self._stop_client_locked()
+                await self.store.add_log("ERROR", "userbot_auth", "ارتباط با بله برای ارسال OTP ناموفق بود", str(exc))
+                return False, f"❌ ارتباط با بله برای ارسال کد تایید ناموفق بود: {exc}"
+
             if isinstance(resp, str):
                 raw_msg = unquote(resp).strip()
                 msg_lower = raw_msg.lower()
                 await self.store.add_log("WARNING", "userbot_auth", "خطای ارسال کد OTP بله", raw_msg or "EMPTY")
+                await self._stop_client_locked()
                 if "block" in msg_lower or "ban" in msg_lower:
                     return False, f"🚫 شماره شما در بله مسدود یا موقتاً بلاک شده است ({raw_msg})."
                 if "limit" in msg_lower or "flood" in msg_lower or "too many" in msg_lower:
@@ -1535,13 +1671,49 @@ class BaleUserbotManager:
                     return False, f"❌ فرمت شماره موبایل توسط بله نامعتبر تشخیص داده شد ({raw_msg})."
                 return False, f"❌ خطای بله هنگام ارسال کد تایید: {raw_msg or 'پاسخ نامشخص'}"
 
+            transaction_hash = getattr(resp, "transaction_hash", None)
+            if not transaction_hash:
+                await self._stop_client_locked()
+                return False, "❌ پاسخ بله برای شروع ورود ناقص بود؛ لطفاً دوباره تلاش کنید."
+
             self._pending_auth = PendingAuthState(
                 phone_int=phone_int,
-                transaction_hash=resp.transaction_hash,
+                transaction_hash=transaction_hash,
                 needs_password=False,
-                next_code_type=resp.next_send_code_type,
+                next_code_type=getattr(resp, "next_send_code_type", None),
             )
             return True, f"کد تایید به شماره `{phone_int}` در بله / پیامک ارسال شد.\nلطفاً کد تایید دریافت‌شده را ارسال کنید:"
+
+    async def _complete_authentication_locked(self, session_content: bytes, *, auth_method: str) -> Tuple[str, str]:
+        """Validate the returned session, persist it encrypted, and start its connection."""
+        if self._client is None:
+            return "failed", "کلاینت ورود بله در دسترس نیست؛ لطفاً ورود را دوباره آغاز کنید."
+        try:
+            self._client._write_session_content(session_content)
+            self._client._parse_session_content(session_content)
+            if not self.is_authenticated:
+                raise RuntimeError("BaleClient did not parse a valid authenticated session")
+            await self.persist_current_session()
+            await self._client.start(run_in_background=True, signal_handling=False)
+            await asyncio.sleep(1.5)
+            self._connected = True
+        except Exception as exc:
+            logger.exception("Could not finalize Bale authentication via %s", auth_method)
+            self._pending_auth = None
+            self.clear_web_otp_token()
+            await self._stop_client_locked()
+            self._session_file_for(self._active_phone).unlink(missing_ok=True)
+            await self.store.add_log("ERROR", "userbot_auth", "تکمیل ورود و ذخیره سشن بله ناموفق بود", str(exc))
+            return "failed", f"❌ ورود تایید شد اما ذخیره یا اتصال سشن بله ناموفق بود: {exc}"
+
+        self._pending_auth = None
+        # Keep the chat id until the web handler can notify the administrator.
+        self._web_otp_token = None
+        self._web_otp_expires_at = None
+        await self.store.add_log(
+            "INFO", "userbot", f"ورود بله از مسیر {auth_method} با موفقیت انجام و رمزنگاری شد.", self.account_summary
+        )
+        return "authenticated", f"احراز هویت کامل شد! حساب متصل: {self.account_summary}"
 
     async def submit_otp_code(self, raw_code: str) -> Tuple[str, str]:
         async with self._client_lock:
@@ -1603,24 +1775,7 @@ class BaleUserbotManager:
                 await self.store.add_log("ERROR", "userbot_auth", "پاسخ باینری خالی از ValidateCode")
                 return "failed", "❌ پاسخ خالی از سرور بله دریافت شد. لطفاً دوباره ورود با OTP را آغاز کنید."
 
-            try:
-                self._client._write_session_content(bytes(content))
-                self._client._parse_session_content(bytes(content))
-            except Exception as exc:
-                self._pending_auth = None
-                self._web_otp_token = None
-                logger.exception("Failed to parse Bale session payload after OTP validation")
-                await self.store.add_log("ERROR", "userbot_auth", "خطا در پردازش توکن سشن بله", str(exc))
-                return "failed", f"❌ کد تایید شد اما پردازش توکن نشست بله با خطا مواجه شد: {exc}"
-
-            self._pending_auth = None
-            self._web_otp_token = None
-            await self.persist_current_session()
-            await self._client.start(run_in_background=True, signal_handling=False)
-            await asyncio.sleep(1.5)
-            self._connected = True
-            await self.store.add_log("INFO", "userbot", "ورود اولیه با کد تایید با موفقیت انجام و رمزنگاری شد.", self.account_summary)
-            return "authenticated", f"ورود با موفقیت انجام شد! حساب متصل: {self.account_summary}"
+            return await self._complete_authentication_locked(bytes(content), auth_method="OTP")
 
     async def submit_2fa_password(self, password: str) -> Tuple[str, str]:
         async with self._client_lock:
@@ -1650,22 +1805,7 @@ class BaleUserbotManager:
                 self._web_otp_token = None
                 return "failed", "❌ پاسخ خالی از سرور بله هنگام بررسی رمز دو مرحله‌ای دریافت شد."
 
-            try:
-                self._client._write_session_content(bytes(content))
-                self._client._parse_session_content(bytes(content))
-            except Exception as exc:
-                self._pending_auth = None
-                self._web_otp_token = None
-                return "failed", f"❌ خطا در پردازش نشست پس از تایید رمز: {exc}"
-
-            self._pending_auth = None
-            self._web_otp_token = None
-            await self.persist_current_session()
-            await self._client.start(run_in_background=True, signal_handling=False)
-            await asyncio.sleep(1.5)
-            self._connected = True
-            await self.store.add_log("INFO", "userbot", "ورود با رمز دو مرحله‌ای با موفقیت انجام شد.", self.account_summary)
-            return "authenticated", f"احراز هویت کامل شد! حساب متصل: {self.account_summary}"
+            return await self._complete_authentication_locked(bytes(content), auth_method="2FA")
 
     async def clear_session_and_logout(self) -> None:
         async with self._client_lock:
@@ -1674,10 +1814,9 @@ class BaleUserbotManager:
             if self._client and self.is_authenticated:
                 try:
                     await self._client.sign_out(delete_session=True)
-                except Exception:
-                    await self._stop_client_locked()
-            else:
-                await self._stop_client_locked()
+                except Exception as exc:
+                    logger.warning("Bale sign-out failed; local session will still be cleared: %s", exc)
+            await self._stop_client_locked()
             if target_phone:
                 self._session_file_for(target_phone).unlink(missing_ok=True)
                 await self.store.delete_session(target_phone)
@@ -1705,11 +1844,12 @@ class BaleUserbotManager:
                 return await fn(client)
             except BaleError as exc:
                 last_exc = exc
-                msg_lower = (exc.message or "").lower()
+                error_message = str(getattr(exc, "message", "") or exc)
+                msg_lower = error_message.lower()
                 if "flood" in msg_lower or "rate" in msg_lower or "too many" in msg_lower:
-                    nums = re.findall(r"\d+", exc.message or "")
+                    nums = re.findall(r"\d+", error_message)
                     wait_sec = min(120, max(15, int(nums[0]) if nums else 30))
-                    logger.warning("Bale FloodWait on %s (%s). Sleeping %ss", op_name, exc.message, wait_sec)
+                    logger.warning("Bale FloodWait on %s (%s). Sleeping %ss", op_name, error_message, wait_sec)
                     await self.store.add_log("WARNING", "userbot", f"محدودیت نرخ بله در {op_name}", f"انتظار {wait_sec} ثانیه")
                     await asyncio.sleep(wait_sec)
                     continue
@@ -1717,7 +1857,7 @@ class BaleUserbotManager:
                     await asyncio.sleep(2.0 * attempt)
                     continue
                 raise
-            except (RuntimeError, ConnectionError, asyncio.TimeoutError) as exc:
+            except (RuntimeError, OSError, ConnectionError, asyncio.TimeoutError) as exc:
                 last_exc = exc
                 logger.warning("Transient userbot error on %s (attempt %d): %s", op_name, attempt, exc)
                 await asyncio.sleep(2.0 * attempt)
@@ -1825,16 +1965,43 @@ class BaleUserbotManager:
         return await self._run_resilient("list_my_joined_channels", _op)
 
     async def send_text_post(self, channel_id: int, text: str) -> Message:
+        chunks = chunk_message(text, max_length=3900)
+
         async def _op(client: Client) -> Message:
-            return await client.send_message(text=text, chat_id=channel_id, chat_type=ChatType.CHANNEL)
+            last_message: Optional[Message] = None
+            for part in chunks:
+                last_message = await client.send_message(
+                    text=part,
+                    chat_id=channel_id,
+                    chat_type=ChatType.CHANNEL,
+                )
+            if last_message is None:
+                raise RuntimeError("Bale returned no message after text publication")
+            return last_message
 
         return await self._run_resilient(f"send_text_post({channel_id})", _op)
+
+    async def _send_media_with_caption(
+        self,
+        client: Client,
+        target_channel_id: int,
+        caption: str,
+        sender: Callable[[Optional[str]], Coroutine[Any, Any, T]],
+    ) -> Message:
+        """Keep media captions within a conservative limit and send overflow as text."""
+        caption_parts = chunk_message(caption, max_length=1000) if (caption or "").strip() else []
+        media_message = await sender(caption_parts[0] if caption_parts else None)
+        for part in caption_parts[1:]:
+            await client.send_message(text=part, chat_id=target_channel_id, chat_type=ChatType.CHANNEL)
+        return media_message
 
     @staticmethod
     def _build_photo_thumb(image_path: Path) -> Tuple[Optional[FileInput], int, int]:
         try:
             with Image.open(image_path) as img:
                 w, h = img.size
+                if w <= 0 or h <= 0 or w * h > 40_000_000:
+                    return None, w, h
                 rgb = img.convert("RGB")
                 rgb.thumbnail((50, 50), Image.Resampling.LANCZOS)
                 buf = BytesIO()
@@ -1882,69 +2049,125 @@ class BaleUserbotManager:
 
                 if (ext and ext.photo) or (mime.startswith("image/") and mime != "image/gif"):
                     thumb, w, h = self._build_photo_thumb(dst_path)
-                    return await client.send_photo(
-                        photo=file_input,
-                        chat_id=target_channel_id,
-                        chat_type=ChatType.CHANNEL,
-                        caption=sanitized_caption or None,
-                        cover_thumb=thumb,
-                        cover_width=w,
-                        cover_height=h,
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        sanitized_caption,
+                        lambda caption: client.send_photo(
+                            photo=file_input,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            cover_thumb=thumb,
+                            cover_width=w,
+                            cover_height=h,
+                        ),
                     )
 
                 if (ext and ext.gif) or mime == "image/gif":
-                    return await client.send_gif(
-                        gif=file_input,
-                        chat_id=target_channel_id,
-                        chat_type=ChatType.CHANNEL,
-                        caption=sanitized_caption or None,
-                        cover_width=(ext.gif.w if ext and ext.gif and ext.gif.w else 640),
-                        cover_height=(ext.gif.h if ext and ext.gif and ext.gif.h else 640),
-                        duration=(ext.gif.duration if ext and ext.gif else None),
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        sanitized_caption,
+                        lambda caption: client.send_gif(
+                            gif=file_input,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            cover_width=(ext.gif.w if ext and ext.gif and ext.gif.w else 640),
+                            cover_height=(ext.gif.h if ext and ext.gif and ext.gif.h else 640),
+                            duration=(ext.gif.duration if ext and ext.gif else None),
+                        ),
                     )
 
                 if (ext and ext.video) or mime.startswith("video/"):
-                    return await client.send_video(
-                        video=file_input,
-                        chat_id=target_channel_id,
-                        chat_type=ChatType.CHANNEL,
-                        caption=sanitized_caption or None,
-                        cover_width=(ext.video.w if ext and ext.video and ext.video.w else 1280),
-                        cover_height=(ext.video.h if ext and ext.video and ext.video.h else 720),
-                        duration=(ext.video.duration if ext and ext.video else None),
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        sanitized_caption,
+                        lambda caption: client.send_video(
+                            video=file_input,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            cover_width=(ext.video.w if ext and ext.video and ext.video.w else 1280),
+                            cover_height=(ext.video.h if ext and ext.video and ext.video.h else 720),
+                            duration=(ext.video.duration if ext and ext.video else None),
+                        ),
                     )
 
                 if ext and ext.voice:
-                    return await client.send_voice(
-                        voice=file_input,
-                        chat_id=target_channel_id,
-                        chat_type=ChatType.CHANNEL,
-                        caption=sanitized_caption or None,
-                        duration=ext.voice.duration,
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        sanitized_caption,
+                        lambda caption: client.send_voice(
+                            voice=file_input,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            duration=ext.voice.duration,
+                        ),
                     )
 
                 if (ext and ext.audio) or mime.startswith("audio/"):
-                    return await client.send_audio(
-                        audio=file_input,
-                        chat_id=target_channel_id,
-                        chat_type=ChatType.CHANNEL,
-                        caption=sanitized_caption or None,
-                        duration=(ext.audio.duration if ext and ext.audio else None),
-                        album=(ext.audio.album if ext and ext.audio else None),
-                        genre=(ext.audio.genre if ext and ext.audio else None),
-                        track=(ext.audio.track if ext and ext.audio else None),
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        sanitized_caption,
+                        lambda caption: client.send_audio(
+                            audio=file_input,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            duration=(ext.audio.duration if ext and ext.audio else None),
+                            album=(ext.audio.album if ext and ext.audio else None),
+                            genre=(ext.audio.genre if ext and ext.audio else None),
+                            track=(ext.audio.track if ext and ext.audio else None),
+                        ),
                     )
 
-                return await client.send_document(
-                    file=file_input,
-                    chat_id=target_channel_id,
-                    chat_type=ChatType.CHANNEL,
-                    caption=sanitized_caption or None,
+                return await self._send_media_with_caption(
+                    client,
+                    target_channel_id,
+                    sanitized_caption,
+                    lambda caption: client.send_document(
+                        file=file_input,
+                        chat_id=target_channel_id,
+                        chat_type=ChatType.CHANNEL,
+                        caption=caption,
+                    ),
                 )
 
             return await self._run_resilient(f"repost_media({target_channel_id})", _download_and_send)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    async def _is_safe_external_media_url(url: str) -> bool:
+        """Allow only HTTPS URLs resolving exclusively to globally routable addresses."""
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme.lower() != "https" or not parsed.hostname:
+                return False
+            if parsed.username or parsed.password or parsed.port not in (None, 443):
+                return False
+            host = parsed.hostname.rstrip(".").lower()
+            if host in {"localhost", "localhost.localdomain"} or host.endswith((".localhost", ".local", ".internal", ".lan")):
+                return False
+
+            try:
+                addresses = [ipaddress.ip_address(host)]
+            except ValueError:
+                loop = asyncio.get_running_loop()
+                records = await asyncio.wait_for(
+                    loop.getaddrinfo(host, 443, type=socket.SOCK_STREAM), timeout=5.0
+                )
+                addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+
+            return bool(addresses) and all(address.is_global for address in addresses)
+        except (ValueError, OSError, asyncio.TimeoutError):
+            return False
 
     async def send_external_media_or_text(
         self,
@@ -1952,52 +2175,130 @@ class BaleUserbotManager:
         text: str,
         media_url: Optional[str] = None,
     ) -> Message:
-        if not media_url or not media_url.startswith(("https://", "http://")):
+        media_url = (media_url or "").strip()
+        if not media_url or not await self._is_safe_external_media_url(media_url):
             return await self.send_text_post(target_channel_id, text)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="bale_ext_"))
+        dst_path: Optional[Path] = None
+        ctype = ""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0), follow_redirects=True) as http:
-                async with http.stream("GET", media_url) as resp:
-                    if resp.status_code >= 400:
-                        return await self.send_text_post(target_channel_id, text)
-                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if not ctype.startswith(("image/", "application/pdf", "video/")):
-                        return await self.send_text_post(target_channel_id, text)
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(25.0, connect=8.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as http:
+                current_url = media_url
+                downloaded = False
+                for redirect_count in range(4):
+                    if not await self._is_safe_external_media_url(current_url):
+                        break
+                    async with http.stream("GET", current_url, headers={"Accept": "image/*,video/mp4,application/pdf"}) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("Location")
+                            if not location or redirect_count == 3:
+                                break
+                            current_url = urljoin(current_url, location)
+                            continue
+                        if resp.status_code != 200:
+                            break
 
-                    ext = mimetypes.guess_extension(ctype) or ".bin"
-                    dst_path = tmp_dir / f"attachment{ext}"
-                    total = 0
-                    with open(dst_path, "wb") as f:
-                        async for chunk in resp.aiter_bytes(65536):
-                            total += len(chunk)
-                            if total > self.settings.max_media_bytes:
-                                return await self.send_text_post(target_channel_id, text)
-                            f.write(chunk)
+                        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        if ctype == "image/jpg":
+                            ctype = "image/jpeg"
+                        allowed_types = {
+                            "image/jpeg", "image/png", "image/webp", "image/gif",
+                            "video/mp4", "application/pdf",
+                        }
+                        if ctype not in allowed_types:
+                            break
 
-            if not dst_path.exists() or dst_path.stat().st_size == 0:
-                return await self.send_text_post(target_channel_id, text)
+                        try:
+                            announced_size = int(resp.headers.get("Content-Length", "0") or 0)
+                        except ValueError:
+                            announced_size = 0
+                        if announced_size > self.settings.max_media_bytes:
+                            break
+
+                        ext = mimetypes.guess_extension(ctype) or ".bin"
+                        dst_path = tmp_dir / f"attachment{ext}"
+                        total = 0
+                        with open(dst_path, "wb") as file_handle:
+                            async for chunk in resp.aiter_bytes(65536):
+                                total += len(chunk)
+                                if total > self.settings.max_media_bytes:
+                                    dst_path.unlink(missing_ok=True)
+                                    dst_path = None
+                                    break
+                                file_handle.write(chunk)
+                        if dst_path is not None and dst_path.exists() and dst_path.stat().st_size > 0:
+                            downloaded = True
+                        break
+
+                if not downloaded:
+                    return await self.send_text_post(target_channel_id, text)
+
+            assert dst_path is not None
 
             async def _send(client: Client) -> Message:
-                fi = FileInput(dst_path, mime_type=ctype)
+                fi = FileInput(dst_path, name=dst_path.name, mime_type=ctype)
                 if ctype.startswith("image/") and ctype != "image/gif":
                     thumb, w, h = self._build_photo_thumb(dst_path)
-                    return await client.send_photo(
-                        photo=fi,
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        text,
+                        lambda caption: client.send_photo(
+                            photo=fi,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            cover_thumb=thumb,
+                            cover_width=w,
+                            cover_height=h,
+                        ),
+                    )
+                if ctype == "image/gif":
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        text,
+                        lambda caption: client.send_gif(
+                            gif=fi,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                            cover_width=640,
+                            cover_height=640,
+                        ),
+                    )
+                if ctype == "video/mp4":
+                    return await self._send_media_with_caption(
+                        client,
+                        target_channel_id,
+                        text,
+                        lambda caption: client.send_video(
+                            video=fi,
+                            chat_id=target_channel_id,
+                            chat_type=ChatType.CHANNEL,
+                            caption=caption,
+                        ),
+                    )
+                return await self._send_media_with_caption(
+                    client,
+                    target_channel_id,
+                    text,
+                    lambda caption: client.send_document(
+                        file=fi,
                         chat_id=target_channel_id,
                         chat_type=ChatType.CHANNEL,
-                        caption=text,
-                        cover_thumb=thumb,
-                        cover_width=w,
-                        cover_height=h,
-                    )
-                if ctype.startswith("video/"):
-                    return await client.send_video(video=fi, chat_id=target_channel_id, chat_type=ChatType.CHANNEL, caption=text)
-                return await client.send_document(file=fi, chat_id=target_channel_id, chat_type=ChatType.CHANNEL, caption=text)
+                        caption=caption,
+                    ),
+                )
 
             return await self._run_resilient(f"send_external_media({target_channel_id})", _send)
         except Exception as exc:
-            logger.debug("External media attachment skipped (%s), sending text post.", exc)
+            logger.warning("External media attachment skipped; publishing text only: %s", exc)
             return await self.send_text_post(target_channel_id, text)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -2024,6 +2325,7 @@ class PipelineOrchestrator:
         self._lock_f2 = asyncio.Lock()
         self._lock_f3 = asyncio.Lock()
         self._lock_queue = asyncio.Lock()
+        self._lock_schedule = asyncio.Lock()
 
     def is_running(self, feature_num: int) -> bool:
         if feature_num == 1:
@@ -2061,33 +2363,36 @@ class PipelineOrchestrator:
         posts: List[Dict[str, str]],
         notes: str = "",
     ) -> int:
-        now = datetime.now(timezone.utc)
-        latest = await self.store.get_latest_pending_schedule()
-        if latest and latest > now:
-            next_slot = latest + timedelta(seconds=self.settings.post_spacing_seconds)
-        else:
-            next_slot = now
+        async with self._lock_schedule:
+            now = datetime.now(timezone.utc)
+            latest = await self.store.get_latest_pending_schedule()
+            if latest and latest > now:
+                next_slot = latest + timedelta(seconds=self.settings.post_spacing_seconds)
+            else:
+                next_slot = now
 
-        enqueued = 0
-        for post in posts:
-            body = (post.get("body") or "").strip()
-            if not body:
-                continue
-            title = (post.get("title") or "").strip()
-            full_text = f"{title}\n\n{body}" if title and not body.startswith(title) else body
-            media_url = (post.get("supplementary_media_url") or "").strip() or None
-            await self.store.enqueue_publish_item(
-                pipeline=pipeline,
-                target_channel_id=target_channel_id,
-                text_content=full_text,
-                scheduled_for=next_slot,
-                media_url=media_url,
-                media_type="media_url" if media_url else "text",
-                source_notes=post.get("reference_note") or notes,
-            )
-            next_slot = next_slot + timedelta(seconds=self.settings.post_spacing_seconds)
-            enqueued += 1
-        return enqueued
+            enqueued = 0
+            for post in posts:
+                if not isinstance(post, dict):
+                    continue
+                body = str(post.get("body") or "").strip()
+                if not body:
+                    continue
+                title = str(post.get("title") or "").strip()
+                full_text = f"{title}\n\n{body}" if title and not body.startswith(title) else body
+                media_url = str(post.get("supplementary_media_url") or "").strip() or None
+                await self.store.enqueue_publish_item(
+                    pipeline=pipeline,
+                    target_channel_id=target_channel_id,
+                    text_content=full_text,
+                    scheduled_for=next_slot,
+                    media_url=media_url,
+                    media_type="media_url" if media_url else "text",
+                    source_notes=str(post.get("reference_note") or notes),
+                )
+                next_slot = next_slot + timedelta(seconds=self.settings.post_spacing_seconds)
+                enqueued += 1
+            return enqueued
 
     async def run_feature_1(self, *, manual: bool = False) -> str:
         if self._lock_f1.locked():
@@ -2156,8 +2461,9 @@ class PipelineOrchestrator:
                     notes=f"تولید از {len(snippets)} پست الهام",
                 )
 
-                for cid, mid, mdate, chash in to_mark:
-                    await self.store.mark_post_processed("feature1", cid, mid, mdate, chash)
+                if enqueued > 0:
+                    for cid, mid, mdate, chash in to_mark:
+                        await self.store.mark_post_processed("feature1", cid, mid, mdate, chash)
 
                 status = f"موفق: {len(snippets)} پست بررسی شد و {enqueued} پست اورجینال در صف انتشار (هر ۲۰ دقیقه) قرار گرفت."
                 await self.store.update_settings(last_run_f1=now_iso, last_status_f1=status)
@@ -2231,17 +2537,21 @@ class PipelineOrchestrator:
                                 raw_text, my_channel_tag=my_tag, extra_source_usernames=source_unames
                             )
 
-                            new_counter = await self.store.increment_copy_counter()
-                            final_text, applied = apply_one_in_ten_sentence(
-                                sanitized, post_number=new_counter, custom_sentence=custom_sentence
-                            )
+                            async with self.store._copy_counter_lock:
+                                next_counter = await self.store.get_copy_counter() + 1
+                                final_text, applied = apply_one_in_ten_sentence(
+                                    sanitized, post_number=next_counter, custom_sentence=custom_sentence
+                                )
+
+                                if has_media:
+                                    await self.userbot.repost_media_message(m, target_id, final_text)
+                                else:
+                                    await self.userbot.send_text_post(target_id, final_text)
+
+                                await self.store.update_settings(copy_counter=next_counter)
+
                             if applied:
                                 sentence_applied_count += 1
-
-                            if has_media:
-                                await self.userbot.repost_media_message(m, target_id, final_text)
-                            else:
-                                await self.userbot.send_text_post(target_id, final_text)
 
                             await self.store.mark_post_processed(
                                 "feature2", cid, m.message_id, m.date, compute_content_hash(final_text)
@@ -2360,8 +2670,9 @@ class PipelineOrchestrator:
                         posts=posts,
                         notes=str(comp_result.get("trend_analysis") or "")[:300],
                     )
-                    for cid, mid, mdate, chash in to_mark:
-                        await self.store.mark_post_processed("feature3", cid, mid, mdate, chash)
+                    if enqueued > 0:
+                        for cid, mid, mdate, chash in to_mark:
+                            await self.store.mark_post_processed("feature3", cid, mid, mdate, chash)
 
                 status = (
                     f"موفق: حوزه «{niche_title}» تشخیص داده شد؛ {verified_new} رقیب جدید تایید و "
@@ -2390,8 +2701,14 @@ class PipelineOrchestrator:
             due_items = await self.store.get_due_queue_items(limit=3)
             published = 0
             for item in due_items:
-                item_id = item["id"]
-                attempts = int(item.get("attempts") or 0) + 1
+                item_id = item.get("id")
+                if not item_id:
+                    logger.error("Skipping malformed publish queue row without id: %r", item)
+                    continue
+                try:
+                    attempts = max(0, int(item.get("attempts") or 0)) + 1
+                except (TypeError, ValueError):
+                    attempts = 1
                 try:
                     await self.store.update_queue_item(item_id, status="publishing", attempts=attempts)
                     await self.userbot.send_external_media_or_text(
@@ -2442,7 +2759,19 @@ class AutomationScheduler:
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _on_done(done: asyncio.Task) -> None:
+            self._tasks.discard(done)
+            if done.cancelled():
+                return
+            try:
+                exc = done.exception()
+            except asyncio.CancelledError:
+                return
+            if exc is not None:
+                logger.error("Unhandled scheduled pipeline task error", exc_info=(type(exc), exc, exc.__traceback__))
+
+        task.add_done_callback(_on_done)
 
     @staticmethod
     def _is_due(last_run_iso: Optional[str], interval_minutes: int) -> bool:
@@ -2880,10 +3209,14 @@ class BaleControlBot:
     async def _handle_message(self, msg: Dict[str, Any]) -> None:
         from_user = msg.get("from") or {}
         user_id = from_user.get("id")
-        chat_id = (msg.get("chat") or {}).get("id")
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
         text = (msg.get("text") or "").strip()
 
         if not chat_id or not user_id:
+            return
+        if chat.get("type") != "private" or str(chat_id) != str(user_id):
+            await self.send_text(chat_id, "🔒 برای امنیت اطلاعات ورود، لطفاً فقط در گفتگوی خصوصی ربات از پنل مدیریت استفاده کنید.")
             return
 
         cfg = await self.store.get_settings()
@@ -3087,6 +3420,7 @@ class BaleControlBot:
                 await self.send_text(chat_id, msg)
                 return
             self._input_state = None
+            self.userbot.clear_web_otp_token()
             await self.send_text(chat_id, msg)
             await self._render_session_menu(chat_id)
             return
@@ -3097,6 +3431,7 @@ class BaleControlBot:
                 await self.send_text(chat_id, msg)
                 return
             self._input_state = None
+            self.userbot.clear_web_otp_token()
             await self.send_text(chat_id, msg)
             await self._render_session_menu(chat_id)
             return
@@ -3263,11 +3598,15 @@ class BaleControlBot:
         from_user = cb.get("from") or {}
         user_id = from_user.get("id")
         msg = cb.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
         message_id = msg.get("message_id")
         data = cb.get("data") or ""
 
         if not user_id or not chat_id:
+            return
+        if chat.get("type") != "private" or str(chat_id) != str(user_id):
+            await self.answer_callback(cb_id, "برای امنیت، فقط در گفتگوی خصوصی ربات اقدام کنید.")
             return
 
         cfg = await self.store.get_settings()
@@ -3482,6 +3821,12 @@ class BaleControlBot:
 async def noindex_middleware(request: web.Request, handler):
     response = await handler(request)
     response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     return response
 
 
@@ -3497,7 +3842,7 @@ class HealthWebServer:
         self.store = store
         self.userbot = userbot
         self.on_web_auth_success = on_web_auth_success
-        self._app = web.Application(middlewares=[noindex_middleware])
+        self._app = web.Application(middlewares=[noindex_middleware], client_max_size=4096)
         self._app.router.add_get("/", self._handle_health)
         self._app.router.add_get("/health", self._handle_health)
         self._app.router.add_get("/otp", self._handle_otp_get)
@@ -3537,18 +3882,22 @@ class HealthWebServer:
                 field_name = "password"
                 input_type = "password"
                 placeholder = "رمز دو مرحله‌ای را وارد کنید"
+                autocomplete_value = "current-password"
+                max_length = 128
             else:
                 label = "کد تایید ارسال‌شده به بله یا پیامک"
                 field_name = "code"
                 input_type = "text"
                 placeholder = "مثلاً 12345"
+                autocomplete_value = "one-time-code"
+                max_length = 12
 
             form_block = f"""
             <form method="post" action="/otp">
               <input type="hidden" name="token" value="{html.escape(token)}" />
               <input type="hidden" name="step" value="{html.escape(step)}" />
               <label for="val">{html.escape(label)}</label>
-              <input id="val" name="{field_name}" type="{input_type}" placeholder="{html.escape(placeholder)}" required autofocus autocomplete="one-time-code" />
+              <input id="val" name="{field_name}" type="{input_type}" placeholder="{html.escape(placeholder)}" required autofocus autocomplete="{autocomplete_value}" maxlength="{max_length}" />
               <button type="submit">تایید و اتصال سشن</button>
             </form>
             """
@@ -3617,12 +3966,19 @@ class HealthWebServer:
         if step == "2fa":
             password = str(form.get("password") or "")
             status, msg = await self.userbot.submit_2fa_password(password)
-        else:
+        elif step == "otp":
             code = str(form.get("code") or "")
             status, msg = await self.userbot.submit_otp_code(code)
+        else:
+            return self._render_otp_page(
+                title="درخواست نامعتبر",
+                body_html="<p>مرحله ورود معتبر نیست. از داخل ربات بله درخواست ورود تازه ایجاد کنید.</p>",
+                show_form=False,
+            )
 
         if status == "authenticated":
             chat_id = self.userbot.web_otp_chat_id
+            self.userbot.clear_web_otp_token()
             if chat_id and self.on_web_auth_success:
                 asyncio.create_task(self.on_web_auth_success(chat_id, msg))
             return self._render_otp_page(
@@ -3691,11 +4047,7 @@ async def run_service() -> None:
     configure_logging(settings.log_level)
 
     store = SupabaseStore(settings.supabase_url, settings.supabase_service_role_key)
-    await store.start()
-
     ai_engine = AIEngine(settings)
-    await ai_engine.start()
-
     userbot = BaleUserbotManager(settings, store)
     orchestrator = PipelineOrchestrator(settings, store, ai_engine, userbot)
     scheduler = AutomationScheduler(settings, store, userbot, orchestrator)
@@ -3707,20 +4059,12 @@ async def run_service() -> None:
         on_web_auth_success=control_bot.notify_web_otp_success,
     )
 
-    await web_server.start()
-
-    try:
-        await control_bot.sync_env_seed()
-        restored = await userbot.restore_from_supabase()
-        if restored:
-            logger.info("Userbot session silently recovered from Supabase on startup.")
-        else:
-            logger.info("No saved userbot session yet; awaiting admin onboarding/OTP via Control Bot.")
-    except Exception as exc:
-        logger.warning("Initial userbot session recovery encountered an issue: %s", exc)
-
-    stop_event = asyncio.Event()
+    bot_task: Optional[asyncio.Task] = None
+    sched_task: Optional[asyncio.Task] = None
+    stop_wait_task: Optional[asyncio.Task] = None
+    web_started = False
     loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
 
     def _request_shutdown(sig_name: str) -> None:
         logger.info("Received %s — initiating graceful shutdown...", sig_name)
@@ -3729,27 +4073,78 @@ async def run_service() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, _request_shutdown, sig.name)
-        except NotImplementedError:
+        except (NotImplementedError, RuntimeError):
+            # Signal handlers are not available in every platform/runtime.
             pass
 
-    bot_task = asyncio.create_task(control_bot.run_forever(), name="control_bot")
-    sched_task = asyncio.create_task(scheduler.run_forever(), name="scheduler")
+    try:
+        await store.start()
+        recovered_queue = await store.recover_interrupted_queue_items()
+        if recovered_queue:
+            logger.warning("Recovered %d interrupted publish queue item(s)", recovered_queue)
+        await ai_engine.start()
+        await web_server.start()
+        web_started = True
 
-    await stop_event.wait()
+        await control_bot.sync_env_seed()
+        try:
+            restored = await userbot.restore_from_supabase()
+            if restored:
+                logger.info("Userbot session silently recovered from Supabase on startup.")
+            else:
+                logger.info("No saved userbot session yet; awaiting admin onboarding/OTP via Control Bot.")
+        except Exception as exc:
+            logger.warning("Initial userbot session recovery encountered an issue: %s", exc)
 
-    logger.info("Flushing state and shutting down engines...")
-    await scheduler.stop()
-    await control_bot.close()
+        bot_task = asyncio.create_task(control_bot.run_forever(), name="control_bot")
+        sched_task = asyncio.create_task(scheduler.run_forever(), name="scheduler")
+        stop_wait_task = asyncio.create_task(stop_event.wait(), name="service_stop_wait")
 
-    for task in (bot_task, sched_task):
-        task.cancel()
-    await asyncio.gather(bot_task, sched_task, return_exceptions=True)
+        watched = {bot_task, sched_task, stop_wait_task}
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        if stop_wait_task not in done:
+            for finished in (bot_task, sched_task):
+                if finished in done and not finished.cancelled():
+                    error = finished.exception()
+                    if error is not None:
+                        logger.error(
+                            "Critical background service task %s stopped unexpectedly",
+                            finished.get_name(),
+                            exc_info=(type(error), error, error.__traceback__),
+                        )
+                    else:
+                        logger.error("Critical background service task %s exited unexpectedly", finished.get_name())
+            stop_event.set()
 
-    await userbot.shutdown()
-    await ai_engine.close()
-    await web_server.stop()
-    await store.close()
-    logger.info("Service stopped cleanly.")
+    finally:
+        logger.info("Flushing state and shutting down engines...")
+        await scheduler.stop()
+        await control_bot.close()
+
+        tasks_to_stop = [task for task in (bot_task, sched_task, stop_wait_task) if task is not None]
+        for task in tasks_to_stop:
+            if not task.done():
+                task.cancel()
+        if tasks_to_stop:
+            await asyncio.gather(*tasks_to_stop, return_exceptions=True)
+
+        try:
+            await userbot.shutdown()
+        except Exception:
+            logger.exception("Error while shutting down Bale Userbot")
+        try:
+            await ai_engine.close()
+        except Exception:
+            logger.exception("Error while closing AI HTTP client")
+        try:
+            await web_server.stop()
+        except Exception:
+            logger.exception("Error while stopping health web server")
+        try:
+            await store.close()
+        except Exception:
+            logger.exception("Error while closing Supabase HTTP client")
+        logger.info("Service stopped cleanly.")
 
 
 def main() -> None:
