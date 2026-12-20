@@ -527,7 +527,7 @@ def load_settings() -> Settings:
         freemodel_api_key=freemodel_key,
         groq_api_key=groq_key,
         mistral_api_key=mistral_key,
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
         freemodel_base_url=(
             os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1").strip() or "https://freemodel.in/v1"
         ).rstrip("/"),
@@ -4035,10 +4035,23 @@ class BaleControlBot:
             await self._render_channels_menu(chat_id, feature_type, message_id)
 
         elif data.startswith("toggle:"):
-            num = int(data.split(":")[1])
+            try:
+                num = int(data.split(":")[1])
+            except (IndexError, ValueError):
+                await self.send_text(chat_id, "شمارهٔ ویژگی معتبر نیست.")
+                return
+            if num not in (1, 2, 3):
+                await self.send_text(chat_id, "شمارهٔ ویژگی معتبر نیست.")
+                return
             cfg = await self.store.get_settings()
             col = f"feature{num}_enabled"
-            await self.store.update_settings(**{col: not bool(cfg.get(col))})
+            new_enabled = not bool(cfg.get(col))
+            changes: Dict[str, Any] = {col: new_enabled}
+            suite = getattr(self, "v2_suite", None)
+            if new_enabled and suite is not None and getattr(suite, "enabled", False):
+                # Avoid carrying a stale future timestamp over from a previous disable period.
+                changes[f"next_run_f{num}"] = _iso_utc(_utc_now())
+            await self.store.update_settings(**changes)
             await self._render_features_menu(chat_id, message_id)
 
         elif data.startswith("run:"):
@@ -4824,6 +4837,7 @@ class V2AutonomySuite:
         self._last_analytics_at: Optional[datetime] = None
         self._last_health_at: Optional[datetime] = None
         self._last_discovery_at: Optional[datetime] = None
+        self._last_scheduler_notice_at: Optional[datetime] = None
         self.enabled = False
         self.last_bootstrap_error = ""
         self.enqueue_lock = asyncio.Lock()
@@ -4863,6 +4877,7 @@ class V2AutonomySuite:
                 # First V2 install is safely paused. Once enabled by the admin, this persists
                 # across Render restarts and resumes automatically.
                 "autopilot_enabled": False, "emergency_stop": False, "publish_mode": "auto",
+                "feature1_enabled": False, "feature2_enabled": False, "feature3_enabled": False,
                 "discovery_enabled": False, "discovery_mode": "suggest", "discovery_max_per_type": 3,
                 "analytics_enabled": True, "self_optimization_enabled": False,
                 "watermark_enabled": False, "watermark_text": "", "topic_cooldown_hours": 24,
@@ -4975,6 +4990,7 @@ class V2AutonomySuite:
             read_count = 0
             try:
                 cfg = await self.store.get_settings()
+                interval_minutes = max(10, min(1440, int(cfg.get("feature2_interval_override_minutes") or self.settings.feature2_interval_minutes)))
                 if not manual and not cfg.get("feature2_enabled"):
                     return "ویژگی ۲ غیرفعال است."
                 target_id = await self.orchestrator._ensure_target_channel_id(cfg)
@@ -4988,7 +5004,7 @@ class V2AutonomySuite:
                 channels = await self.store.list_channels("copy_source", active_only=True)
                 if not channels:
                     status = "هیچ منبعی در فهرست کپی ثبت نشده است."
-                    await self.store.update_settings(last_run_f2=_iso_utc(), last_status_f2=status, next_run_f2=_iso_utc(_utc_now() + timedelta(minutes=self.settings.feature2_interval_minutes)))
+                    await self.store.update_settings(last_run_f2=_iso_utc(), last_status_f2=status, next_run_f2=_iso_utc(_utc_now() + timedelta(minutes=interval_minutes)))
                     return status
                 latest = await self.store.get_latest_pending_schedule()
                 cfg_next = _parse_utc(cfg.get("next_allowed_publish_at"))
@@ -5098,7 +5114,7 @@ class V2AutonomySuite:
                         await self.store.add_log("WARNING", "feature2", f"خطا در خواندن منبع {channel.get('channel_ref', 'نامشخص')}", str(channel_exc))
                 await self.store.update_settings(
                     copy_counter=copy_counter, last_run_f2=_iso_utc(),
-                    next_run_f2=_iso_utc(_utc_now() + timedelta(minutes=self.settings.feature2_interval_minutes)),
+                    next_run_f2=_iso_utc(_utc_now() + timedelta(minutes=interval_minutes)),
                     last_status_f2=f"{queued} پست برای انتشار زمان‌بندی شد؛ انتشار از کنترل‌گر سراسری انجام می‌شود.",
                 )
                 await self.persistence.record_pipeline_run(
@@ -5112,7 +5128,7 @@ class V2AutonomySuite:
 
     async def dispatch_one(self, *, manual: bool = False) -> int:
         """Send at most one queue item; manual dispatch may bypass autopilot pause but never emergency stop."""
-        if self.publish_lock.locked() or not self.userbot.is_authenticated:
+        if self.publish_lock.locked() or not self.userbot.is_connected:
             return 0
         async with self.publish_lock:
             cfg = await self.store.get_settings()
@@ -5965,6 +5981,15 @@ async def _v2_execute_scheduled_pipeline(scheduler: AutomationScheduler, number:
         logger.exception("Scheduled feature %s crashed", number)
         result = f"خطا در اجرای خودکار ویژگی {number}: {exc}"
 
+    # A lock-service failure/remote lease is not a completed pipeline run. Preserve a short
+    # retry window instead of leaving the next run postponed for the whole configured interval.
+    if result.startswith((f"قفل اجرای ویژگی {number}", f"ویژگی {number} در نمونهٔ دیگری")):
+        try:
+            retry_at = _utc_now() + timedelta(minutes=5)
+            await scheduler.store.update_settings(**{f"next_run_f{number}": retry_at.isoformat()})
+        except Exception:
+            logger.exception("Could not schedule retry for feature %s after lock contention", number)
+
     try:
         suite = getattr(scheduler, "v2_suite", None)
         control_bot = getattr(suite, "control_bot", None) if suite else None
@@ -5980,76 +6005,189 @@ async def _v2_execute_scheduled_pipeline(scheduler: AutomationScheduler, number:
 # Persistent scheduler: all due features can start in the same tick; dispatching posts remains globally serialized.
 _v1_scheduler_run_forever = AutomationScheduler.run_forever
 async def _v2_scheduler_run_forever(self) -> None:
-    suite_at_start = getattr(self, "v2_suite", None)
-    if suite_at_start is None or not getattr(suite_at_start, "enabled", False):
-        return await _v1_scheduler_run_forever(self)
+    suite = getattr(self, "v2_suite", None)
+
+    async def notify_blocked(reason: str) -> None:
+        """Notify the administrator at most once every ten minutes for a stable blocker."""
+        if suite is None:
+            return
+        now_notice = _utc_now()
+        previous = getattr(suite, "_last_scheduler_notice_at", None)
+        if previous and now_notice - previous < timedelta(minutes=10):
+            return
+        suite._last_scheduler_notice_at = now_notice
+        logger.warning("Autopilot is waiting: %s", reason)
+        await self.store.add_log("WARNING", "autopilot", "اتوپایلوت در انتظار پیش‌نیاز است", reason)
+        try:
+            cfg_notice = await self.store.get_settings()
+            admin_id = int(cfg_notice.get("admin_user_id") or self.settings.env_admin_user_id or 0)
+            control_bot = getattr(suite, "control_bot", None)
+            if admin_id and control_bot:
+                await control_bot.send_text(admin_id, "⏸ وضعیت اتوپایلوت: " + reason)
+        except Exception:
+            logger.exception("Could not send autopilot readiness notification")
+
+    # If the additive V2 migration is absent, retain legacy pipelines but still respect
+    # the persistent autopilot switch. The old scheduler ignored this switch entirely.
+    if suite is None or not getattr(suite, "enabled", False):
+        detail = getattr(suite, "last_bootstrap_error", "") if suite is not None else "V2 suite is not attached"
+        logger.warning("V2 scheduler unavailable; entering guarded legacy scheduler. %s", detail)
+        tick = 0
+        while not self._stop_event.is_set():
+            try:
+                cfg = await self.store.get_settings()
+                if bool(cfg.get("autopilot_enabled", False)):
+                    if self.userbot.is_connected:
+                        # V2 bootstrap is unavailable, so the atomic distributed queue claim and
+                        # emergency-stop RPC cannot be trusted. Continue analysis/queueing only;
+                        # never fall back to the legacy publisher, which has no global safety lease.
+                        await notify_blocked(
+                            "لایهٔ V2 دیتابیس آماده نیست؛ تحلیل و صف‌بندی می‌تواند انجام شود اما انتشار خودکار تا رفع migration و فعال‌شدن قفل اتمیک متوقف است."
+                        )
+                        if tick % 3 == 0 and (cfg.get("target_channel_ref") or cfg.get("target_channel_id")):
+                            for number, env_interval in (
+                                (1, self.settings.feature1_interval_minutes),
+                                (2, self.settings.feature2_interval_minutes),
+                                (3, self.settings.feature3_interval_minutes),
+                            ):
+                                if cfg.get(f"feature{number}_enabled") and not self.orchestrator.is_running(number):
+                                    last_key = f"last_run_f{number}"
+                                    if self._is_due(cfg.get(last_key), env_interval):
+                                        if number == 1:
+                                            self._spawn(self.orchestrator.run_feature_1(manual=False))
+                                        elif number == 2:
+                                            self._spawn(self.orchestrator.run_feature_2(manual=False))
+                                        else:
+                                            self._spawn(self.orchestrator.run_feature_3(manual=False))
+                    else:
+                        await notify_blocked("حساب شخصی بله متصل نیست؛ زمان اجرای ویژگی‌ها حفظ شده و پس از اتصال دوباره بررسی می‌شود.")
+                tick += 1
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Guarded legacy scheduler iteration failed")
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                continue
+        logger.info("Guarded legacy scheduler stopped")
+        return
+
     logger.info("V2 persistent scheduler started")
     while not self._stop_event.is_set():
         try:
-            suite = getattr(self, "v2_suite", None)
             cfg = await self.store.get_settings()
-            if suite and getattr(suite, "enabled", False) and bool(cfg.get("autopilot_enabled", False)):
+            if bool(cfg.get("autopilot_enabled", False)):
                 now = _utc_now()
-                # Health and executive digest must run even if the personal session is
-                # unauthenticated; otherwise the guardian would be blind exactly when
-                # the account session expires or is disconnected.
+
+                # Health and digest run even when the account session is disconnected,
+                # so the guardian can attempt recovery.
                 health_due = suite._last_health_at is None or now - suite._last_health_at >= timedelta(minutes=2)
                 if health_due:
                     suite._last_health_at = now
-                    self._spawn(_v2_run_leased_job(suite, "health_guardian", _v2_health_cycle(suite), lease_seconds=900))
+                    self._spawn(_v2_run_leased_job(
+                        suite, "health_guardian", _v2_health_cycle(suite), lease_seconds=900
+                    ))
 
-                if self.userbot.is_authenticated:
+                if self.userbot.is_connected:
                     await self.orchestrator.process_due_queue_once()
-                    # Each pipeline has its own local and distributed lock. All independently
-                    # due features are launched in this scheduler tick instead of globally
-                    # serializing the three pipelines behind one shared global pipeline lock.
-                    scheduled_next: List[datetime] = []
-                    for num, env_interval in ((1, self.settings.feature1_interval_minutes), (2, self.settings.feature2_interval_minutes), (3, self.settings.feature3_interval_minutes)):
-                        interval = max(10, min(1440, int(cfg.get(f"feature{num}_interval_override_minutes") or env_interval)))
-                        if not cfg.get(f"feature{num}_enabled"):
-                            saved_next = _parse_utc(cfg.get(f"next_run_f{num}"))
-                            if saved_next:
-                                scheduled_next.append(saved_next)
-                            continue
-                        if self.orchestrator.is_running(num):
-                            saved_next = _parse_utc(cfg.get(f"next_run_f{num}"))
-                            if saved_next:
-                                scheduled_next.append(saved_next)
-                            continue
-                        last_run = _parse_utc(cfg.get(f"last_run_f{num}"))
-                        next_run = _parse_utc(cfg.get(f"next_run_f{num}"))
-                        if next_run is None:
-                            next_run = last_run + timedelta(minutes=interval) if last_run else now
-                        if now >= next_run:
-                            next_value = now + timedelta(minutes=interval)
-                            await self.store.update_settings(**{f"next_run_f{num}": next_value.isoformat()})
-                            scheduled_next.append(next_value)
-                            if num == 1:
-                                self._spawn(_v2_execute_scheduled_pipeline(self, 1))
-                            elif num == 2:
-                                self._spawn(_v2_execute_scheduled_pipeline(self, 2))
+
+                    target_ready = bool(cfg.get("target_channel_id") or cfg.get("target_channel_ref"))
+                    enabled_features = [
+                        n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))
+                    ]
+
+                    if enabled_features and not target_ready:
+                        for number in enabled_features:
+                            status_key = f"last_status_f{number}"
+                            waiting_status = "در انتظار تنظیم کانال هدف؛ زمان اجرای خودکار حفظ شده است."
+                            if cfg.get(status_key) != waiting_status:
+                                await self.store.update_settings(**{status_key: waiting_status})
+                        await notify_blocked("کانال هدف تنظیم نشده است؛ ابتدا کانال هدف را در داشبورد مشخص کن.")
+
+                    elif enabled_features:
+                        scheduled_next: List[datetime] = []
+                        for number, env_interval in (
+                            (1, self.settings.feature1_interval_minutes),
+                            (2, self.settings.feature2_interval_minutes),
+                            (3, self.settings.feature3_interval_minutes),
+                        ):
+                            if not cfg.get(f"feature{number}_enabled"):
+                                saved_next = _parse_utc(cfg.get(f"next_run_f{number}"))
+                                if saved_next:
+                                    scheduled_next.append(saved_next)
+                                continue
+
+                            if self.orchestrator.is_running(number):
+                                saved_next = _parse_utc(cfg.get(f"next_run_f{number}"))
+                                if saved_next:
+                                    scheduled_next.append(saved_next)
+                                continue
+
+                            interval = max(
+                                10,
+                                min(1440, int(cfg.get(f"feature{number}_interval_override_minutes") or env_interval)),
+                            )
+                            last_run = _parse_utc(cfg.get(f"last_run_f{number}"))
+                            next_run = _parse_utc(cfg.get(f"next_run_f{number}"))
+                            if next_run is None:
+                                next_run = last_run + timedelta(minutes=interval) if last_run else now
+
+                            if now >= next_run:
+                                next_value = now + timedelta(minutes=interval)
+                                await self.store.update_settings(**{
+                                    f"next_run_f{number}": next_value.isoformat()
+                                })
+                                scheduled_next.append(next_value)
+                                self._spawn(_v2_execute_scheduled_pipeline(self, number))
                             else:
-                                self._spawn(_v2_execute_scheduled_pipeline(self, 3))
-                        else:
-                            scheduled_next.append(next_run)
-                    if scheduled_next:
-                        await self.store.update_settings(next_run_at=min(scheduled_next).isoformat())
+                                scheduled_next.append(next_run)
+
+                        if scheduled_next:
+                            await self.store.update_settings(next_run_at=min(scheduled_next).isoformat())
+
+                    else:
+                        await notify_blocked("اتوپایلوت روشن است اما هیچ ویژگی فعالی وجود ندارد؛ یکی از ویژگی‌های ۱، ۲ یا ۳ را روشن کن.")
+
                     if cfg.get("discovery_enabled"):
                         due = _parse_utc(cfg.get("next_discovery_at"))
                         if due is None or now >= due:
-                            await self.store.update_settings(next_discovery_at=(now + timedelta(hours=24)).isoformat())
-                            self._spawn(_v2_run_leased_job(suite, "discovery", suite.discover_sources(), lease_seconds=3600))
+                            await self.store.update_settings(
+                                next_discovery_at=(now + timedelta(hours=24)).isoformat()
+                            )
+                            self._spawn(_v2_run_leased_job(
+                                suite, "discovery", suite.discover_sources(), lease_seconds=3600
+                            ))
+
                     next_analytics = _parse_utc(cfg.get("next_analytics_at"))
-                    analytics_due = next_analytics is None or now >= next_analytics
-                    if analytics_due:
+                    if cfg.get("analytics_enabled", True) and (
+                        next_analytics is None or now >= next_analytics
+                    ):
                         next_analytics = now + timedelta(hours=1)
-                        await self.store.update_settings(last_analytics_at=now.isoformat(), next_analytics_at=next_analytics.isoformat())
-                        self._spawn(_v2_run_leased_job(suite, "analytics", _v2_analytics_cycle(suite), lease_seconds=3600))
+                        await self.store.update_settings(
+                            last_analytics_at=now.isoformat(),
+                            next_analytics_at=next_analytics.isoformat(),
+                        )
+                        self._spawn(_v2_run_leased_job(
+                            suite, "analytics", _v2_analytics_cycle(suite), lease_seconds=3600
+                        ))
+                else:
+                    enabled_features = [
+                        n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))
+                    ]
+                    for number in enabled_features:
+                        status_key = f"last_status_f{number}"
+                        waiting_status = "در انتظار اتصال حساب شخصی بله؛ زمان اجرای خودکار حفظ شده است."
+                        if cfg.get(status_key) != waiting_status:
+                            await self.store.update_settings(**{status_key: waiting_status})
+                    await notify_blocked(
+                        "حساب شخصی بله متصل نیست؛ نگهبان سلامت در حال تلاش برای بازیابی سشن است و اجرای ویژگی‌ها پس از اتصال شروع می‌شود."
+                    )
             # With autopilot paused, the scheduler intentionally performs no autonomous work.
         except asyncio.CancelledError:
             break
-        except Exception as exc:
-            logger.exception("V2 scheduler loop failed: %s", exc)
+        except Exception:
+            logger.exception("V2 scheduler loop failed")
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
         except asyncio.TimeoutError:
@@ -6141,7 +6279,7 @@ async def _v2_render_dashboard(self, chat_id: int, message_id: Optional[int] = N
     insp = len(await self.store.list_channels("inspiration", active_only=True))
     copy = len(await self.store.list_channels("copy_source", active_only=True))
     comps = len(await self.store.list_channels("competitor", active_only=True))
-    autopilot = bool(cfg.get("autopilot_enabled", True))
+    autopilot = bool(cfg.get("autopilot_enabled", False))
     emergency = bool(cfg.get("emergency_stop"))
     next_publish = _parse_utc(cfg.get("next_allowed_publish_at"))
     countdown = max(0, int((next_publish - _utc_now()).total_seconds() // 60)) if next_publish else 0
@@ -6219,26 +6357,48 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
         return
     if data == "v2:autopilot":
         new_value = not bool(cfg.get("autopilot_enabled", False))
-        changes: Dict[str, Any] = {"autopilot_enabled": new_value}
         enabled_features = [n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))]
+        target_ready = bool(cfg.get("target_channel_id") or cfg.get("target_channel_ref"))
+
+        if new_value and not enabled_features:
+            await self.send_text(
+                chat_id,
+                "⚠️ اتوپایلوت روشن نشد؛ ابتدا حداقل یکی از ویژگی‌های ۱، ۲ یا ۳ را از «مدیریت ویژگی‌ها» فعال کن."
+            )
+            await self._render_dashboard(chat_id, message_id)
+            return
+        if new_value and not target_ready:
+            await self.send_text(
+                chat_id,
+                "⚠️ اتوپایلوت روشن نشد؛ ابتدا کانال هدف را از بخش «کانال هدف و برندینگ» تنظیم کن."
+            )
+            await self._render_dashboard(chat_id, message_id)
+            return
+
+        changes: Dict[str, Any] = {"autopilot_enabled": new_value}
         if new_value:
-            # Do not wait for the old V1 interval on the first V2 run after enabling.
+            # Mark enabled features due now; the scheduler will preserve this due state
+            # until the account is connected and a target channel is available.
             immediate_at = _iso_utc(_utc_now())
             for number in enabled_features:
                 changes[f"next_run_f{number}"] = immediate_at
-            changes["next_run_at"] = immediate_at if enabled_features else None
+            changes["next_run_at"] = immediate_at
         await self.store.update_settings(**changes)
         await self.store.add_log("INFO", "autopilot", f"حالت تمام‌اتوماتیک {'فعال' if new_value else 'متوقف'} شد")
         if new_value:
-            if enabled_features:
-                await self.send_text(
-                    chat_id,
-                    "🚀 اتوپایلوت فعال شد. اجرای اولیهٔ ویژگی‌های روشن در چرخهٔ بعدی زمان‌بند آغاز می‌شود: "
-                    + "، ".join(f"ویژگی {n}" for n in enabled_features)
-                    + ". هر سه ویژگی می‌توانند هم‌زمان تحلیل کنند؛ انتشار همچنان از صف سراسری و با فاصلهٔ امن انجام می‌شود."
-                )
+            if self.userbot.is_connected:
+                session_note = "حساب شخصی بله متصل است؛ اجرای اولیه در چرخهٔ بعدی زمان‌بند آغاز می‌شود."
             else:
-                await self.send_text(chat_id, "🚀 اتوپایلوت فعال شد؛ اما هنوز هیچ‌کدام از سه ویژگی روشن نیست. ابتدا ویژگی‌های موردنظر را از منوی مدیریت ویژگی‌ها فعال کن.")
+                session_note = "اتوپایلوت فعال است، اما تا اتصال حساب شخصی بله هیچ پایپ‌لاینی اجرا یا منتشر نمی‌شود؛ از بخش مدیریت سشن ورود را کامل کن."
+            await self.send_text(
+                chat_id,
+                "🚀 اتوپایلوت فعال شد برای "
+                + "، ".join(f"ویژگی {n}" for n in enabled_features)
+                + ". " + session_note
+                + " انتشار فقط از صف سراسری و با رعایت توقف اضطراری و فاصلهٔ انتشار انجام می‌شود."
+            )
+        else:
+            await self.send_text(chat_id, "⏸ اتوپایلوت متوقف شد؛ صف موجود حذف نمی‌شود و انتشار خودکار متوقف می‌ماند.")
         await self._render_dashboard(chat_id, message_id)
     elif data == "v2:emergency":
         new_value = not bool(cfg.get("emergency_stop"))
