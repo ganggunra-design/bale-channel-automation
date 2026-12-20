@@ -3306,7 +3306,14 @@ class BaleControlBot:
         url = f"{self.api_base}/{method}"
         for attempt in range(1, 4):
             try:
-                resp = await self._client.post(url, json=payload or {})
+                # Bale's long-polling examples send getUpdates parameters as a GET query.
+                # Sending timeout only in a POST JSON body can be ignored by some API
+                # gateways; then getUpdates may return [] immediately and the old loop
+                # spins continuously, starving callbacks and the Render event loop.
+                if method == "getUpdates":
+                    resp = await self._client.get(url, params=payload or {})
+                else:
+                    resp = await self._client.post(url, json=payload or {})
                 try:
                     data = resp.json()
                 except ValueError as exc:
@@ -4194,26 +4201,48 @@ class BaleControlBot:
                     pass
 
     async def _safe_handle_callback(self, cb: Dict[str, Any]) -> None:
+        callback_data = str(cb.get("data") or "")[:120]
+        logger.info("Received Bale control callback: %s", callback_data or "<empty>")
         try:
             await self._handle_callback(cb)
+            logger.info("Finished Bale control callback: %s", callback_data or "<empty>")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            logger.exception("Error handling callback query: %s", exc)
+            logger.exception("Error handling callback query %s: %s", callback_data, exc)
             chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
             if chat_id:
                 try:
                     await self.send_text(chat_id, f"❌ خطای داخلی دکمه: {exc}")
                 except Exception:
-                    pass
+                    logger.exception("Could not send callback error to administrator")
 
     async def run_forever(self) -> None:
         logger.info("BaleControlBot polling started (tapi.bale.ai).")
         await self.start_http()
         consecutive_empty_failures = 0
+        loop = asyncio.get_running_loop()
+        last_empty_poll_notice = loop.time()
         while not self._stop_event.is_set():
             try:
                 updates = await self._api("getUpdates", {"offset": self._offset, "limit": 50, "timeout": 25})
                 if isinstance(updates, list):
                     consecutive_empty_failures = 0
+                    if not updates:
+                        # Defensive throttle even when Bale's gateway does not honor
+                        # long-poll timeout. This prevents a tight empty-response loop.
+                        now_mono = loop.time()
+                        if now_mono - last_empty_poll_notice >= 60.0:
+                            logger.info("Bale Control Bot polling is healthy; no pending updates")
+                            last_empty_poll_notice = now_mono
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    logger.info("Bale Control Bot received %d update(s)", len(updates))
+                    if len(self._tasks) > 100:
+                        logger.warning("Control Bot has %d active update-handler tasks; possible API/database backlog", len(self._tasks))
                     for upd in updates:
                         if not isinstance(upd, dict):
                             continue
