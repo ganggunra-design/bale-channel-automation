@@ -1601,7 +1601,9 @@ class BaleUserbotManager:
         self._active_phone: str = settings.env_bale_phone_number
         self._client: Optional[Client] = None
         self._client_lock = asyncio.Lock()
-        self._api_semaphore = asyncio.Semaphore(2)
+        # Serializes all recovery attempts so several pipelines cannot restart the same socket concurrently.
+        self._recovery_lock = asyncio.Lock()
+        self._api_semaphore = asyncio.Semaphore(1)  # Serialize requests over the shared Bale WebSocket
         self._pending_auth: Optional[PendingAuthState] = None
         self._connected = False
         self._web_otp_token: Optional[str] = None
@@ -2037,30 +2039,66 @@ class BaleUserbotManager:
                 await self.store.delete_session(target_phone)
 
     async def _ensure_ready(self) -> Client:
-        # Some Bale response models are loaded lazily by the client. Re-scan and rebuild
-        # dependent schemas immediately before the first network request.
-        install_baleclient_schema_compatibility()
-        if not self.is_authenticated or self._client is None:
-            restored = await self.restore_from_supabase()
-            if not restored:
-                raise UserbotUnavailableError("سشن یوزربات فعال نیست. لطفاً از بخش مدیریت سشن وارد شوید.")
+        """
+        Return only a verified connected Bale client.
 
-        assert self._client is not None
-        if not self.is_connected:
-            async with self._client_lock:
-                if not self.is_connected:
-                    logger.info("Reconnecting Bale Userbot WebSocket...")
-                    await self._client.start(run_in_background=True, signal_handling=False)
-                    await asyncio.sleep(1.5)
-        return self._client
+        A Bale websocket can enter a closing state while the authenticated identity
+        (_me) remains cached. Calling Client.start() again on that same instance is
+        unsafe in this state. Rebuild the client from the encrypted Supabase session
+        instead, and serialize recovery so concurrent pipelines cannot race.
+        """
+        install_baleclient_schema_compatibility()
+
+        if self.is_connected and self._client is not None:
+            return self._client
+
+        async with self._recovery_lock:
+            # Another coroutine may have completed recovery while this one waited.
+            if self.is_connected and self._client is not None:
+                return self._client
+
+            last_error: Optional[Exception] = None
+            for attempt in range(1, 3):
+                try:
+                    logger.warning(
+                        "Bale Userbot socket is not healthy; rebuilding client from encrypted session (attempt %d/2)",
+                        attempt,
+                    )
+                    restored = await self.restore_from_supabase()
+                    if restored and self.is_connected and self._client is not None:
+                        logger.info("Bale Userbot websocket recovery completed successfully.")
+                        return self._client
+
+                    last_error = UserbotUnavailableError(
+                        "بازیابی سشن انجام نشد یا اتصال WebSocket پس از بازیابی سالم نشد."
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Bale Userbot recovery attempt %d failed: %s",
+                        attempt,
+                        exc,
+                        exc_info=True,
+                    )
+
+                if attempt < 2:
+                    await asyncio.sleep(2.0 * attempt)
+
+            raise UserbotUnavailableError(
+                f"اتصال حساب شخصی بله برقرار نشد؛ بازیابی مجدد ناموفق بود: {last_error}"
+            )
 
     async def _run_resilient(self, op_name: str, fn: Callable[[Client], Coroutine[Any, Any, T]]) -> T:
         last_exc: Optional[Exception] = None
         for attempt in range(1, 4):
             try:
-                client = await self._ensure_ready()
                 async with self._api_semaphore:
+                    client = await self._ensure_ready()
                     return await fn(client)
+            except UserbotUnavailableError:
+                raise
             except BaleError as exc:
                 last_exc = exc
                 error_message = str(getattr(exc, "message", "") or exc)
@@ -3262,22 +3300,36 @@ class BaleControlBot:
         task.add_done_callback(_on_done)
 
     async def _api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+        """Call Bale Bot API with bounded retries and actionable error logging."""
         await self.start_http()
         assert self._client is not None
         url = f"{self.api_base}/{method}"
         for attempt in range(1, 4):
             try:
                 resp = await self._client.post(url, json=payload or {})
-                data = resp.json()
-                if not data.get("ok"):
-                    logger.debug("Bale Bot API %s warning: %s", method, data.get("description", resp.text))
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Bale API {method} returned non-JSON HTTP {resp.status_code}: {resp.text[:250]}"
+                    ) from exc
+
+                if not isinstance(data, dict) or not data.get("ok"):
+                    description = data.get("description", resp.text) if isinstance(data, dict) else resp.text
+                    # A rejected token/permission is not a transient debug-only event.
+                    logger.error(
+                        "Bale Bot API rejected %s (HTTP %s): %s",
+                        method, resp.status_code, str(description)[:400],
+                    )
                     return None
                 return data.get("result")
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 if attempt < 3:
-                    await asyncio.sleep(1.0 * attempt)
+                    await asyncio.sleep(float(attempt))
                     continue
-                logger.warning("Bale Bot API %s failed: %s", method, exc)
+                logger.exception("Bale Bot API %s failed after retries: %s", method, exc)
                 return None
 
     async def send_text(self, chat_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> None:
@@ -4156,23 +4208,47 @@ class BaleControlBot:
     async def run_forever(self) -> None:
         logger.info("BaleControlBot polling started (tapi.bale.ai).")
         await self.start_http()
+        consecutive_empty_failures = 0
         while not self._stop_event.is_set():
             try:
                 updates = await self._api("getUpdates", {"offset": self._offset, "limit": 50, "timeout": 25})
                 if isinstance(updates, list):
+                    consecutive_empty_failures = 0
                     for upd in updates:
+                        if not isinstance(upd, dict):
+                            continue
                         uid = upd.get("update_id")
                         if isinstance(uid, int) and uid >= self._offset:
                             self._offset = uid + 1
-                        if "message" in upd:
+                        if "message" in upd and isinstance(upd["message"], dict):
                             self._spawn(self._safe_handle_message(upd["message"]))
-                        elif "callback_query" in upd:
+                        elif "callback_query" in upd and isinstance(upd["callback_query"], dict):
                             self._spawn(self._safe_handle_callback(upd["callback_query"]))
+                else:
+                    # An invalid token, API rejection, proxy error, or malformed response used
+                    # to make this loop hammer getUpdates continuously with no delay.
+                    consecutive_empty_failures += 1
+                    delay = min(60.0, 5.0 * (2 ** min(consecutive_empty_failures - 1, 3)))
+                    logger.warning(
+                        "Bale getUpdates returned no usable result; retrying in %.0f seconds. "
+                        "Check BALE_BOT_TOKEN and ensure no second service polls the same token.",
+                        delay,
+                    )
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Control bot polling error: %s", exc)
-                await asyncio.sleep(3.0)
+                consecutive_empty_failures += 1
+                delay = min(60.0, 3.0 * (2 ** min(consecutive_empty_failures - 1, 4)))
+                logger.exception("Control bot polling error; retrying in %.0f seconds: %s", delay, exc)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        logger.info("BaleControlBot polling stopped")
 
 
 # ==============================================================================
@@ -4204,21 +4280,33 @@ class HealthWebServer:
         self.userbot = userbot
         self.on_web_auth_success = on_web_auth_success
         self._app = web.Application(middlewares=[noindex_middleware], client_max_size=4096)
-        self._app.router.add_get("/", self._handle_health)
+        # Render liveness probes must be fast and independent of external dependencies.
+        self._app.router.add_get("/", self._handle_liveness)
+        self._app.router.add_get("/healthz", self._handle_liveness)
         self._app.router.add_get("/health", self._handle_health)
+        self._app.router.add_get("/readyz", self._handle_health)
         self._app.router.add_get("/otp", self._handle_otp_get)
         self._app.router.add_post("/otp", self._handle_otp_post)
         self._runner: web.AppRunner | None = None
 
+    async def _handle_liveness(self, request: web.Request) -> web.Response:
+        """Cheap liveness endpoint for Render; it proves the Python web process is alive."""
+        return web.json_response({"status": "ok", "service": "bale-automation"}, status=200)
+
     async def _handle_health(self, request: web.Request) -> web.Response:
-        db_ok = await self.store.health_check()
+        """Dependency/readiness endpoint. Do not configure Render liveness to use this path."""
+        try:
+            db_ok = await asyncio.wait_for(self.store.health_check(), timeout=5.0)
+        except Exception as exc:
+            logger.warning("Health readiness probe could not reach Supabase: %s", exc)
+            db_ok = False
         payload = {
             "status": "ok" if db_ok else "degraded",
             "supabase": db_ok,
             "userbot_authenticated": self.userbot.is_authenticated,
             "userbot_connected": self.userbot.is_connected,
         }
-        return web.json_response(payload, status=200)
+        return web.json_response(payload, status=200 if db_ok else 503)
 
     @staticmethod
     def _render_otp_page(
@@ -4389,7 +4477,8 @@ class HealthWebServer:
 
     async def stop(self) -> None:
         if self._runner is not None:
-            await self._runner.cleanup()
+            runner, self._runner = self._runner, None
+            await runner.cleanup()
             logger.info("Health check server stopped.")
 
 
@@ -4638,10 +4727,18 @@ class V2Persistence:
         )
         return len(rows or [])
 
-    async def claim_next_publish(self, *, manual: bool = False) -> Optional[Dict[str, Any]]:
-        """Atomically claim one due row and reserve the global traffic lease in Supabase."""
+    async def claim_next_publish(
+        self, *, manual: bool = False, queue_item_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claim the next due row or one specific row using a DB traffic lease."""
         try:
-            result = await self.store._request("POST", "/rpc/bale_bot_claim_next_publish", json_body={"p_manual": bool(manual)}, retries=1)
+            if queue_item_id:
+                endpoint = "/rpc/bale_bot_claim_queue_item"
+                payload = {"p_queue_item_id": str(queue_item_id), "p_manual": bool(manual)}
+            else:
+                endpoint = "/rpc/bale_bot_claim_next_publish"
+                payload = {"p_manual": bool(manual)}
+            result = await self.store._request("POST", endpoint, json_body=payload, retries=1)
             if isinstance(result, list):
                 return result[0] if result else None
             if isinstance(result, dict):
@@ -4833,6 +4930,8 @@ class V2AutonomySuite:
         # Pipeline execution locks are per-feature in PipelineOrchestrator (_lock_f1/_lock_f2/_lock_f3).
         # Only final publishing remains globally serialized.
         self.publish_lock = asyncio.Lock()
+        # All pipelines share one Bale Userbot/WebSocket. Run one pipeline at a time.
+        self.pipeline_execution_lock = asyncio.Lock()
         self.control_bot: Optional[BaleControlBot] = None
         self._last_analytics_at: Optional[datetime] = None
         self._last_health_at: Optional[datetime] = None
@@ -4872,7 +4971,12 @@ class V2AutonomySuite:
             probe_token = str(uuid.uuid4())
             if not await self.persistence.acquire_job_lock("bootstrap:compatibility-check", probe_token, lease_seconds=30):
                 raise RuntimeError("Supabase job-lock RPC is unavailable")
+            # Null-ID probe validates the exact-row atomic claim RPC without claiming any item.
             await self.persistence.release_job_lock("bootstrap:compatibility-check", probe_token)
+            await self.store._request(
+                "POST", "/rpc/bale_bot_claim_queue_item",
+                json_body={"p_queue_item_id": None, "p_manual": True}, retries=1,
+            )
             defaults = {
                 # First V2 install is safely paused. Once enabled by the admin, this persists
                 # across Render restarts and resumes automatically.
@@ -5126,8 +5230,10 @@ class V2AutonomySuite:
                 await self.store.add_log("ERROR", "feature2", "خطا در صف‌بندی هوشمند کپی", str(exc))
                 return f"خطا در اجرای ویژگی ۲: {exc}"
 
-    async def dispatch_one(self, *, manual: bool = False) -> int:
-        """Send at most one queue item; manual dispatch may bypass autopilot pause but never emergency stop."""
+    async def dispatch_one(
+        self, *, manual: bool = False, queue_item_id: Optional[str] = None
+    ) -> int:
+        """Send at most one queue item; a selected row still obeys emergency stop and global cooldown."""
         if self.publish_lock.locked() or not self.userbot.is_connected:
             return 0
         async with self.publish_lock:
@@ -5137,7 +5243,7 @@ class V2AutonomySuite:
             allowed_at = _parse_utc(cfg.get("next_allowed_publish_at"))
             if allowed_at and _utc_now() < allowed_at:
                 return 0
-            item = await self.persistence.claim_next_publish(manual=manual)
+            item = await self.persistence.claim_next_publish(manual=manual, queue_item_id=queue_item_id)
             if not item:
                 return 0
             item_id = str(item.get("id") or "")
@@ -5599,11 +5705,13 @@ class V2AutonomySuite:
         last_alert = _parse_utc(cfg.get("last_disconnect_alert_at"))
         restored = False
         try:
-            # Also attempt recovery when the client is no longer authenticated (not only
-            # when an authenticated websocket reports disconnected).
-            restored = await self.userbot.restore_from_supabase()
+            # Use the same serialized stop/recreate/verify path as normal Userbot API calls.
+            await self.userbot._ensure_ready()
+            restored = self.userbot.is_connected
+        except UserbotUnavailableError as exc:
+            logger.warning("Health guardian could not restore the Bale Userbot: %s", exc)
         except Exception as exc:
-            logger.warning("Health guardian reconnect failed: %s", exc)
+            logger.exception("Health guardian reconnect failed: %s", exc)
         if not restored and not self.userbot.is_connected and (not last_alert or _utc_now() - last_alert > timedelta(minutes=30)):
             admin_id = int(cfg.get("admin_user_id") or self.settings.env_admin_user_id or 0)
             if admin_id and self.control_bot:
@@ -5905,6 +6013,34 @@ async def _v2_run_pipeline_with_lock(
                 )
             except Exception:
                 logger.exception("Could not persist pipeline run metrics for feature %s", number)
+
+
+# The original V2 lock only serialized the same feature across replicas.
+# It allowed features 1, 2 and 3 to operate concurrently on one Bale WebSocket,
+# which can trigger transport-close errors and starve the Render health endpoint.
+_v2_run_pipeline_with_distributed_lock = _v2_run_pipeline_with_lock
+async def _v2_run_pipeline_with_lock(
+    orchestrator: PipelineOrchestrator,
+    number: int,
+    runner: Callable[[], Coroutine[Any, Any, str]],
+) -> str:
+    suite = getattr(orchestrator, "v2_suite", None)
+    if suite is None or not getattr(suite, "enabled", False):
+        return await _v2_run_pipeline_with_distributed_lock(orchestrator, number, runner)
+
+    pending = getattr(orchestrator, "_v2_pending_pipeline_numbers", None)
+    if pending is None:
+        pending = set()
+        setattr(orchestrator, "_v2_pending_pipeline_numbers", pending)
+    if number in pending or orchestrator.is_running(number):
+        return f"ویژگی {number} هم‌اکنون در حال اجرا یا در صف اجراست."
+
+    pending.add(number)
+    try:
+        async with suite.pipeline_execution_lock:
+            return await _v2_run_pipeline_with_distributed_lock(orchestrator, number, runner)
+    finally:
+        pending.discard(number)
 
 
 async def _v2_run_feature_1(self, *, manual: bool = False) -> str:
@@ -6273,23 +6409,71 @@ BaleControlBot._render_channels_menu = _v2_render_channels_menu
 BaleControlBot._render_logs_menu = _v2_render_logs_menu
 
 # Persian V2 dashboard and management callbacks; old v1 menus remain available.
+def _v2_remaining_text(target: Optional[datetime], now: Optional[datetime] = None) -> str:
+    """Human-readable countdown; refreshed whenever the dashboard/queue is opened."""
+    if target is None:
+        return "زمانی ثبت نشده"
+    current = now or _utc_now()
+    seconds = max(0, int((target - current).total_seconds()))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days} روز و {hours} ساعت"
+    if hours:
+        return f"{hours} ساعت و {minutes} دقیقه"
+    if minutes:
+        return f"{minutes} دقیقه و {secs} ثانیه"
+    return f"{secs} ثانیه"
+
+
+def _v2_queue_effective_time(row: Dict[str, Any], allowed_at: Optional[datetime]) -> Optional[datetime]:
+    scheduled_at = _parse_utc(row.get("scheduled_for"))
+    if scheduled_at is None:
+        return allowed_at
+    if allowed_at and allowed_at > scheduled_at:
+        return allowed_at
+    return scheduled_at
+
+
 async def _v2_render_dashboard(self, chat_id: int, message_id: Optional[int] = None) -> None:
     cfg = await self.store.get_settings()
-    pending_q = await (self.v2_suite.persistence.count_queue() if getattr(self, "v2_suite", None) and getattr(self.v2_suite, "enabled", False) else self.store.count_pending_queue())
+    suite = getattr(self, "v2_suite", None)
+    v2_ready = bool(suite and getattr(suite, "enabled", False))
+    pending_q = await (suite.persistence.count_queue() if v2_ready else self.store.count_pending_queue())
     insp = len(await self.store.list_channels("inspiration", active_only=True))
     copy = len(await self.store.list_channels("copy_source", active_only=True))
     comps = len(await self.store.list_channels("competitor", active_only=True))
     autopilot = bool(cfg.get("autopilot_enabled", False))
     emergency = bool(cfg.get("emergency_stop"))
-    next_publish = _parse_utc(cfg.get("next_allowed_publish_at"))
-    countdown = max(0, int((next_publish - _utc_now()).total_seconds() // 60)) if next_publish else 0
-    next_label = f"{countdown} دقیقه" if next_publish and countdown else ("اکنون/پس از آماده‌شدن صف" if not next_publish else "کمتر از یک دقیقه")
+    next_allowed = _parse_utc(cfg.get("next_allowed_publish_at"))
+    next_pending: List[Dict[str, Any]] = []
+    if v2_ready:
+        next_pending = await suite.persistence.queue_rows(status="pending", limit=1)
+    if emergency:
+        next_label = "متوقف به‌علت توقف اضطراری"
+    elif next_pending:
+        queue_next = _v2_queue_effective_time(next_pending[0], next_allowed)
+        next_label = _v2_remaining_text(queue_next)
+        next_label += f" | مورد: {str(next_pending[0].get('pipeline') or 'نامشخص')}"
+        if not autopilot:
+            next_label += " | اتوپایلوت خاموش؛ انتشار خودکار متوقف است"
+    else:
+        approval_rows = await suite.persistence.queue_rows(status="pending_approval", limit=1) if v2_ready else []
+        if approval_rows:
+            next_label = "منتظر تأیید مدیر"
+        elif next_allowed and next_allowed > _utc_now():
+            next_label = f"{_v2_remaining_text(next_allowed)} تا پایان فاصلهٔ امن؛ صف فعلاً خالی است"
+        else:
+            next_label = "صف خالی است؛ پس از آماده‌شدن محتوا نمایش داده می‌شود"
     mode = "نیازمند تأیید مدیر" if cfg.get("publish_mode") == "approval" else "انتشار خودکار"
     connection = "🟢 متصل" if self.userbot.is_connected else ("🟡 ورود انجام شده، اتصال در حال بازیابی" if self.userbot.is_authenticated else "🔴 قطع")
     intervals = []
     for number, env_value in ((1, self.settings.feature1_interval_minutes), (2, self.settings.feature2_interval_minutes), (3, self.settings.feature3_interval_minutes)):
         chosen = int(cfg.get(f"feature{number}_interval_override_minutes") or env_value)
-        intervals.append(f"ویژگی {number}: {chosen} دقیقه")
+        next_run = _parse_utc(cfg.get(f"next_run_f{number}"))
+        remain = _v2_remaining_text(next_run) if next_run else "هنوز زمان‌بندی نشده"
+        intervals.append(f"ویژگی {number}: هر {chosen} دقیقه (بعدی: {remain})")
     text = (
         "🎛 داشبورد هوشمند و خودگردان بله — نسخه ۲\n━━━━━━━━━━━━━━━━━━━━\n"
         f"🚀 حالت تمام‌اتوماتیک: {'🟢 فعال' if autopilot else '🔴 متوقف'}\n"
@@ -6298,15 +6482,15 @@ async def _v2_render_dashboard(self, chat_id: int, message_id: Optional[int] = N
         f"📢 کانال هدف: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
         f"🎯 موضوع کانال: {cfg.get('detected_niche') or 'هنوز تحلیل نشده'}\n"
         f"📨 صف انتشار/تأیید: {pending_q} مورد | حالت: {mode}\n"
-        f"⏳ زمان تا مجاز شدن انتشار بعدی: {next_label}\n"
+        f"⏳ زمان مانده تا انتشار بعدی: {next_label}\n"
         f"💡 الهام: {insp} | 📋 کپی: {copy} | 🕵️ رقبا: {comps}\n"
         f"📊 تحلیل: {'روشن' if cfg.get('analytics_enabled', True) else 'خاموش'} | کشف خودکار: {'روشن' if cfg.get('discovery_enabled') else 'خاموش'}\n"
-        f"🕒 زمان‌بندی: {' | '.join(intervals)}"
+        f"🕒 زمان‌بندی ویژگی‌ها: {' | '.join(intervals)}"
     )
     kb = self._kb([
         [("🚀 روشن/خاموش تمام‌اتوماتیک", "v2:autopilot"), ("🛑 توقف اضطراری صف", "v2:emergency")],
-        [("📝 تغییر حالت انتشار", "v2:publish_mode"), ("📨 صف انتشار و تأیید", "v2:queue")],
-        [("⏩ انتشار دستی یک مورد از صف", "v2:publish_one")],
+        [("📝 تغییر حالت انتشار", "v2:publish_mode"), ("📨 صف و شمارش معکوس انتشار", "v2:queue")],
+        [("⏩ انتشار دستی یک مورد آماده", "v2:publish_one")],
         [("📈 تحلیل ۷ روزه", "v2:analytics:7"), ("📊 امروز", "v2:analytics:1"), ("📅 ۳۰ روز", "v2:analytics:30")],
         [("📦 پشتیبان JSON", "v2:export_json"), ("📄 خروجی CSV", "v2:export_csv"), ("🔎 کشف منابع", "v2:discover")],
         [("🧠 بازخورد خودبهینه‌سازی", "v2:self_opt"), ("🧭 حالت کشف منابع", "v2:discovery_mode")],
@@ -6320,6 +6504,7 @@ async def _v2_render_dashboard(self, chat_id: int, message_id: Optional[int] = N
         [("🛡 تنظیمات امنیت", "menu:auth_settings"), ("📜 گزارش‌ها", "menu:logs")],
     ])
     await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
+
 BaleControlBot._render_dashboard = _v2_render_dashboard
 
 _v1_handle_callback = BaleControlBot._handle_callback
@@ -6351,7 +6536,7 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
         detail_text = f"\nجزئیات بررسی هنگام راه‌اندازی: `{detail[:900]}`" if detail else ""
         await self.send_text(
             chat_id,
-            "لایهٔ نسخهٔ ۲ آماده نیست. پس از اجرای migration_v2_fixed.sql، کش اسکیمای Supabase را تازه‌سازی و سرویس Render را Restart کنید."
+            "لایهٔ نسخهٔ ۲ آماده نیست. فایل‌های migration_v2_fixed.sql و migration_v2_queue_controls.sql را در Supabase اجرا کن، سپس کش اسکیمای Supabase را تازه‌سازی و Render را Restart کن."
             + detail_text,
         )
         return
@@ -6440,21 +6625,49 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
         await self.store.update_settings(min_global_gap_seconds=value)
         await self.send_text(chat_id, f"⏱ حداقل فاصلهٔ سراسری انتشار روی {value // 60} دقیقه تنظیم شد. فاصلهٔ ویژهٔ پست‌های اصلی و کپی همچنان اعمال می‌شود.")
         await self._render_dashboard(chat_id, message_id)
+    elif data.startswith("v2:schedule_set:"):
+        parts = data.split(":")
+        try:
+            number, minutes = int(parts[2]), int(parts[3])
+        except (IndexError, ValueError):
+            await self.send_text(chat_id, "درخواست زمان‌بندی نامعتبر است.")
+            return
+        allowed_minutes = {0, 10, 15, 30, 60, 120, 180, 360, 720, 1440}
+        if number not in (1, 2, 3) or minutes not in allowed_minutes:
+            await self.send_text(chat_id, "مقدار زمان‌بندی مجاز نیست.")
+            return
+        env_default = {1: self.settings.feature1_interval_minutes, 2: self.settings.feature2_interval_minutes, 3: self.settings.feature3_interval_minutes}[number]
+        effective_minutes = minutes or env_default
+        override = None if minutes == 0 else minutes
+        next_run = _utc_now() + timedelta(minutes=effective_minutes)
+        await self.store.update_settings(**{
+            f"feature{number}_interval_override_minutes": override,
+            f"next_run_f{number}": next_run.isoformat(),
+            "next_run_at": next_run.isoformat(),
+        })
+        await self.store.add_log("INFO", "schedule", f"زمان‌بندی ویژگی {number} تغییر کرد", f"interval_minutes={effective_minutes}")
+        label = f"تنظیم محیطی ({env_default} دقیقه)" if minutes == 0 else f"هر {minutes} دقیقه"
+        await self.send_text(chat_id, f"✅ زمان‌بندی ویژگی {number} روی {label} قرار گرفت. اجرای بعدی: {_v2_remaining_text(next_run)} دیگر. برای اجرای بدون انتظار، از منوی مدیریت ویژگی‌ها «اجرای فوری» را بزن.")
+        await self._render_dashboard(chat_id, message_id)
     elif data.startswith("v2:schedule:"):
-        number = int(data.rsplit(":", 1)[1])
+        try:
+            number = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            number = 0
         if number not in (1, 2, 3):
             await self.send_text(chat_id, "شمارهٔ ویژگی معتبر نیست.")
             return
         env_default = {1: self.settings.feature1_interval_minutes, 2: self.settings.feature2_interval_minutes, 3: self.settings.feature3_interval_minutes}[number]
-        current = int(cfg.get(f"feature{number}_interval_override_minutes") or 0)
-        choices = [0, 30, 60, 120, 180, 360]
-        next_value = choices[(choices.index(current) + 1) % len(choices)] if current in choices else 0
-        field = f"feature{number}_interval_override_minutes"
-        next_run = None if next_value == 0 else _iso_utc(_utc_now() + timedelta(minutes=next_value))
-        await self.store.update_settings(**{field: (None if next_value == 0 else next_value), f"next_run_f{number}": next_run})
-        label = f"استفاده از تنظیم محیطی ({env_default} دقیقه)" if next_value == 0 else f"هر {next_value} دقیقه"
-        await self.send_text(chat_id, f"🕒 زمان‌بندی ویژگی {number}: {label}")
-        await self._render_dashboard(chat_id, message_id)
+        current = int(cfg.get(f"feature{number}_interval_override_minutes") or env_default)
+        next_run = _parse_utc(cfg.get(f"next_run_f{number}"))
+        lines = [f"🕒 زمان‌بندی ویژگی {number}", "━━━━━━━━━━━━━━━━━━━━", f"فاصله فعلی: هر {current} دقیقه", f"اجرای بعدی: {_v2_remaining_text(next_run) if next_run else 'هنوز تعیین نشده'}"]
+        choices = [10, 15, 30, 60, 120, 180, 360, 720, 1440]
+        buttons: List[List[tuple[str, str]]] = []
+        for idx in range(0, len(choices), 3):
+            buttons.append([(f"هر {value} دقیقه", f"v2:schedule_set:{number}:{value}") for value in choices[idx:idx + 3]])
+        buttons.append([(f"استفاده از پیش‌فرض محیطی ({env_default})", f"v2:schedule_set:{number}:0")])
+        buttons.append([("🏠 داشبورد", "menu:home")])
+        await self.edit_or_send(chat_id, message_id, "\n".join(lines), reply_markup=self._kb(buttons))
     elif data == "v2:discovery_mode":
         mode = "auto" if str(cfg.get("discovery_mode") or "suggest") != "auto" else "suggest"
         await self.store.update_settings(discovery_mode=mode)
@@ -6474,24 +6687,45 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
         await self.send_text(chat_id, "✅ یک مورد از صف منتشر شد." if sent_count else "ℹ️ مورد آماده‌ای برای انتشار وجود ندارد، زمان مجاز نرسیده یا توقف اضطراری فعال است.")
         await self._render_dashboard(chat_id, message_id)
     elif data == "v2:queue":
-        rows = await suite.persistence.queue_rows(limit=12)
+        rows = await self.store._request(
+            "GET", "/bale_bot_publish_queue",
+            params={
+                "status": "in.(pending,pending_approval,publishing,uncertain)",
+                "select": "*", "order": "scheduled_for.asc", "limit": "12",
+            },
+        ) or []
         if not rows:
-            await self.send_text(chat_id, "📭 صف انتشار خالی است.")
+            await self.send_text(chat_id, "📭 صف انتشار خالی است.", reply_markup=self._kb([[ ("🔄 بروزرسانی", "v2:queue"), ("🏠 داشبورد", "menu:home") ]]))
             return
-        lines = ["📨 صف انتشار و تأیید", "━━━━━━━━━━━━━━━━━━━━"]
+        cfg_now = await self.store.get_settings()
+        allowed_at = _parse_utc(cfg_now.get("next_allowed_publish_at"))
+        lines = ["📨 صف انتشار و زمان باقی‌مانده", "━━━━━━━━━━━━━━━━━━━━"]
         buttons: List[List[tuple[str, str]]] = []
+        status_labels = {"pending": "در انتظار انتشار", "pending_approval": "در انتظار تأیید", "publishing": "در حال انتشار", "published": "منتشرشده", "rejected": "ردشده", "uncertain": "⚠️ نتیجه نامشخص؛ نیازمند بررسی", "uncertain_reviewed": "بررسی‌شده؛ بدون ارسال مجدد", "failed": "ناموفق"}
+        pipeline_labels = {"feature1": "ویژگی ۱", "feature2": "ویژگی ۲", "feature3": "ویژگی ۳", "viral_radar": "رادار روند"}
         for row in rows:
             status = str(row.get("status") or "")
-            status_labels = {"pending": "در انتظار انتشار", "pending_approval": "در انتظار تأیید", "publishing": "در حال انتشار", "published": "منتشرشده", "rejected": "ردشده", "uncertain": "⚠️ نتیجه نامشخص؛ نیازمند بررسی", "uncertain_reviewed": "بررسی‌شده؛ بدون ارسال مجدد"}
-            pipeline_labels = {"feature1": "ویژگی ۱", "feature2": "ویژگی ۲", "feature3": "ویژگی ۳", "viral_radar": "رادار روند"}
-            label = status_labels.get(status, status)
-            lines.append(f"• {pipeline_labels.get(str(row.get('pipeline')), str(row.get('pipeline')))} | {label} | {str(row.get('text_content') or '')[:75]}")
-            if status == "pending_approval":
-                buttons.append([(f"✅ تأیید {str(row.get('id'))[:8]}", f"v2:queue_approve:{row.get('id')}"), (f"✏️ بازنویسی {str(row.get('id'))[:8]}", f"v2:queue_rewrite:{row.get('id')}")])
-                buttons.append([(f"⏰ یک ساعت بعد {str(row.get('id'))[:8]}", f"v2:queue_delay:{row.get('id')}"), (f"❌ رد {str(row.get('id'))[:8]}", f"v2:queue_reject:{row.get('id')}")])
-            elif status == "uncertain":
-                buttons.append([(f"✅ بررسی شد {str(row.get('id'))[:8]}", f"v2:queue_reviewed:{row.get('id')}")])
-        buttons.append([("🏠 منوی اصلی", "menu:home")])
+            item_id = str(row.get("id") or "")
+            short_id = item_id[:8]
+            pipeline = pipeline_labels.get(str(row.get("pipeline")), str(row.get("pipeline") or "نامشخص"))
+            scheduled_at = _parse_utc(row.get("scheduled_for"))
+            title = str(row.get("text_content") or "").replace("\n", " ")[:68]
+            lines.append(f"• {pipeline} | {status_labels.get(status, status)} | {title}")
+            if scheduled_at:
+                if status == "pending":
+                    effective_at = _v2_queue_effective_time(row, allowed_at)
+                    lines.append(f"  ⏳ زمان باقی‌مانده: {_v2_remaining_text(effective_at)} | زمان ثبت‌شده: {scheduled_at.strftime('%Y-%m-%d %H:%M UTC')}")
+                elif status == "pending_approval":
+                    lines.append(f"  🕒 زمان پیشنهادی پس از تأیید: {scheduled_at.strftime('%Y-%m-%d %H:%M UTC')} | منتظر تأیید مدیر")
+            if status == "pending" and item_id:
+                buttons.append([(f"🚀 انتشار فوری {short_id}", f"v2:queue_now:{item_id}"), (f"🕒 تغییر زمان {short_id}", f"v2:queue_time:{item_id}")])
+            elif status == "pending_approval" and item_id:
+                buttons.append([(f"✅ تأیید و انتشار فوری {short_id}", f"v2:queue_approve_now:{item_id}"), (f"🕒 تغییر زمان {short_id}", f"v2:queue_time:{item_id}")])
+                buttons.append([(f"✅ تأیید {short_id}", f"v2:queue_approve:{item_id}"), (f"✏️ بازنویسی {short_id}", f"v2:queue_rewrite:{item_id}")])
+                buttons.append([(f"❌ رد {short_id}", f"v2:queue_reject:{item_id}")])
+            elif status == "uncertain" and item_id:
+                buttons.append([(f"✅ بررسی شد {short_id}", f"v2:queue_reviewed:{item_id}")])
+        buttons.append([("🔄 بروزرسانی زمان‌ها", "v2:queue"), ("🏠 داشبورد", "menu:home")])
         await self.send_text(chat_id, "\n".join(lines), reply_markup=self._kb(buttons))
     elif data.startswith("v2:queue_approve:"):
         qid = data.split(":", 2)[2]
@@ -6537,6 +6771,37 @@ BaleControlBot._handle_callback = _v2_handle_callback
 
 _v1_process_state_input = BaleControlBot._process_state_input
 async def _v2_process_state_input(self, chat_id: int, text: str) -> None:
+    if isinstance(self._input_state, str) and self._input_state.startswith("v2_queue_time_input:"):
+        qid = self._input_state.split(":", 1)[1]
+        raw = translate_digits((text or "").strip()).replace("Z", "+00:00")
+        try:
+            qid = str(uuid.UUID(qid))
+            chosen_at = datetime.fromisoformat(raw)
+        except (ValueError, TypeError, AttributeError):
+            await self.send_text(chat_id, "❌ قالب تاریخ معتبر نیست. نمونه صحیح: `2026-12-25T18:30:00+03:30`؛ منطقه زمانی را حتماً وارد کن:")
+            return
+        if chosen_at.tzinfo is None:
+            await self.send_text(chat_id, "❌ منطقه زمانی وارد نشده است. در انتهای تاریخ `+03:30` یا `Z` اضافه کن:")
+            return
+        chosen_at = chosen_at.astimezone(timezone.utc)
+        if chosen_at < _utc_now() - timedelta(seconds=30):
+            await self.send_text(chat_id, "❌ زمان انتخابی در گذشته است. یک زمان آینده وارد کن:")
+            return
+        if chosen_at > _utc_now() + timedelta(days=365):
+            await self.send_text(chat_id, "❌ زمان‌بندی بیش از یک سال آینده مجاز نیست. زمان نزدیک‌تری انتخاب کن:")
+            return
+        rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "id,status", "limit": "1"}) or []
+        if not rows or rows[0].get("status") not in ("pending", "pending_approval"):
+            self._input_state = None
+            await self.send_text(chat_id, "این آیتم دیگر در وضعیت قابل زمان‌بندی نیست.")
+            return
+        await self.store.update_queue_item(qid, scheduled_for=chosen_at.isoformat(), error_message="زمان دقیق انتشار توسط مدیر تنظیم شد.")
+        status = str(rows[0].get("status"))
+        self._input_state = None
+        await self.store.add_log("INFO", "publish_queue", "زمان دقیق انتشار توسط مدیر تنظیم شد", f"queue_id={qid}, scheduled_for={chosen_at.isoformat()}")
+        note = " آیتم همچنان تا تأیید مدیر منتشر نمی‌شود." if status == "pending_approval" else ""
+        await self.send_text(chat_id, f"✅ زمان دقیق آیتم {qid[:8]} روی `{chosen_at.strftime('%Y-%m-%d %H:%M UTC')}` ذخیره شد.{note}", reply_markup=self._kb([[ ("🔄 مشاهده صف و زمان‌ها", "v2:queue"), ("🏠 داشبورد", "menu:home") ]]))
+        return
     if self._input_state == "v2_blacklist":
         raw = (text or "").strip()
         words = [] if raw.casefold() in ("پاک", "خالی", "clear") else [x.strip() for x in re.split(r"[,،\n]+", raw) if x.strip()]
@@ -6630,7 +6895,7 @@ BaleControlBot._render_dashboard = _v2_render_dashboard_with_backup
 _old_v2_handle_callback = BaleControlBot._handle_callback
 async def _v2_handle_callback_extended(self, cb: Dict[str, Any]) -> None:
     data = str(cb.get("data") or "")
-    if data not in ("v2:export_json", "v2:export_csv", "v2:channels_noop") and not data.startswith(("v2:analytics:", "v2:queue_rewrite:", "v2:queue_delay:", "v2:channels:", "v2:logs:", "v2:delch_confirm:", "v2:delch_yes:")):
+    if data not in ("v2:export_json", "v2:export_csv", "v2:channels_noop") and not data.startswith(("v2:analytics:", "v2:queue_rewrite:", "v2:queue_delay:", "v2:queue_time:", "v2:queue_time_input:", "v2:queue_set_time:", "v2:queue_now:", "v2:queue_approve_now:", "v2:channels:", "v2:logs:", "v2:delch_confirm:", "v2:delch_yes:")):
         return await _old_v2_handle_callback(self, cb)
     cb_id = cb.get("id", "")
     user_id = (cb.get("from") or {}).get("id")
@@ -6655,7 +6920,7 @@ async def _v2_handle_callback_extended(self, cb: Dict[str, Any]) -> None:
         detail_text = f"\nجزئیات بررسی هنگام راه‌اندازی: `{detail[:900]}`" if detail else ""
         await self.send_text(
             chat_id,
-            "لایهٔ نسخهٔ ۲ آماده نیست. پس از اجرای migration_v2_fixed.sql، کش اسکیمای Supabase را تازه‌سازی و سرویس Render را Restart کنید."
+            "لایهٔ نسخهٔ ۲ آماده نیست. فایل‌های migration_v2_fixed.sql و migration_v2_queue_controls.sql را در Supabase اجرا کن، سپس کش اسکیمای Supabase را تازه‌سازی و Render را Restart کن."
             + detail_text,
         )
         return
@@ -6683,6 +6948,127 @@ async def _v2_handle_callback_extended(self, cb: Dict[str, Any]) -> None:
         value = data.rsplit(":", 1)[1]
         days = 1 if value == "1" else (30 if value == "30" else 7)
         await self.send_text(chat_id, await suite.analytics_summary(days=days))
+    elif data.startswith("v2:queue_time:"):
+        qid = data.split(":", 2)[2]
+        try:
+            qid = str(uuid.UUID(qid))
+        except (ValueError, TypeError, AttributeError):
+            await self.send_text(chat_id, "شناسه آیتم صف معتبر نیست.")
+            return
+        rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "id,status,scheduled_for", "limit": "1"}) or []
+        if not rows or rows[0].get("status") not in ("pending", "pending_approval"):
+            await self.send_text(chat_id, "این آیتم دیگر قابل زمان‌بندی نیست؛ وضعیت آن تغییر کرده است.")
+            return
+        status = str(rows[0].get("status"))
+        scheduled_at = _parse_utc(rows[0].get("scheduled_for"))
+        lines = [f"🕒 تغییر زمان انتشار {qid[:8]}", f"وضعیت: {'منتظر تأیید مدیر' if status == 'pending_approval' else 'در صف انتشار'}"]
+        if scheduled_at:
+            lines.append(f"زمان فعلی: {scheduled_at.strftime('%Y-%m-%d %H:%M UTC')}")
+        delay_choices = [(0, "همین حالا"), (5, "۵ دقیقه بعد"), (15, "۱۵ دقیقه بعد"), (30, "۳۰ دقیقه بعد"), (60, "۱ ساعت بعد"), (180, "۳ ساعت بعد"), (360, "۶ ساعت بعد"), (720, "۱۲ ساعت بعد"), (1440, "۲۴ ساعت بعد")]
+        buttons: List[List[tuple[str, str]]] = []
+        for idx in range(0, len(delay_choices), 3):
+            buttons.append([(label, f"v2:queue_set_time:{qid}:{minutes}") for minutes, label in delay_choices[idx:idx + 3]])
+        buttons.append([("📅 تعیین تاریخ و ساعت دقیق", f"v2:queue_time_input:{qid}")])
+        buttons.append([("↩️ بازگشت به صف", "v2:queue"), ("🏠 داشبورد", "menu:home")])
+        await self.send_text(chat_id, "\n".join(lines) + "\n\nتغییر زمان، تأیید مدیر را دور نمی‌زند. انتشار فوری نیز فاصله امن سراسری و توقف اضطراری را رعایت می‌کند.", reply_markup=self._kb(buttons))
+    elif data.startswith("v2:queue_time_input:"):
+        qid = data.split(":", 2)[2]
+        try:
+            qid = str(uuid.UUID(qid))
+        except (ValueError, TypeError, AttributeError):
+            await self.send_text(chat_id, "شناسه آیتم صف معتبر نیست.")
+            return
+        rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "id,status", "limit": "1"}) or []
+        if not rows or rows[0].get("status") not in ("pending", "pending_approval"):
+            await self.send_text(chat_id, "این آیتم دیگر قابل زمان‌بندی نیست.")
+            return
+        self._input_state = f"v2_queue_time_input:{qid}"
+        await self.send_text(chat_id, "📅 تاریخ و ساعت دقیق را همراه منطقه زمانی بفرست.\nمثال: `2026-12-25T18:30:00+03:30` یا `2026-12-25T15:00:00Z`\nمنطقه زمانی الزامی است؛ برای لغو بنویس /cancel")
+    elif data.startswith("v2:queue_set_time:"):
+        parts = data.split(":")
+        if len(parts) != 4:
+            await self.send_text(chat_id, "درخواست تغییر زمان نامعتبر است.")
+            return
+        _, _, qid, delay_text = parts
+        try:
+            qid = str(uuid.UUID(qid))
+            delay_minutes = int(delay_text)
+        except (ValueError, TypeError, AttributeError):
+            await self.send_text(chat_id, "شناسه یا زمان انتخاب‌شده معتبر نیست.")
+            return
+        if delay_minutes not in (0, 5, 15, 30, 60, 180, 360, 720, 1440):
+            await self.send_text(chat_id, "زمان انتخاب‌شده مجاز نیست.")
+            return
+        rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "id,status", "limit": "1"}) or []
+        if not rows or rows[0].get("status") not in ("pending", "pending_approval"):
+            await self.send_text(chat_id, "این آیتم دیگر در وضعیت قابل زمان‌بندی نیست.")
+            return
+        new_time = _utc_now() + timedelta(minutes=delay_minutes)
+        await self.store.update_queue_item(qid, scheduled_for=new_time.isoformat(), error_message="زمان انتشار توسط مدیر تغییر کرد.")
+        delay_label = "اکنون" if delay_minutes == 0 else f"{delay_minutes} دقیقه دیگر"
+        approval_note = " این آیتم همچنان تا تأیید مدیر منتشر نمی‌شود." if rows[0].get("status") == "pending_approval" else ""
+        await self.store.add_log("INFO", "publish_queue", "زمان یک آیتم صف توسط مدیر تغییر کرد", f"queue_id={qid}, delay_minutes={delay_minutes}")
+        if delay_minutes == 0 and rows[0].get("status") == "pending":
+            sent_count = await suite.dispatch_one(manual=True, queue_item_id=qid)
+            if sent_count:
+                result_text = f"✅ زمان آیتم {qid[:8]} روی اکنون تنظیم و پست منتشر شد."
+            else:
+                fresh_cfg = await self.store.get_settings()
+                allowed_at = _parse_utc(fresh_cfg.get("next_allowed_publish_at"))
+                if bool(fresh_cfg.get("emergency_stop")):
+                    why = "توقف اضطراری فعال است؛ آیتم در صف باقی ماند."
+                elif not self.userbot.is_connected:
+                    why = "حساب شخصی بله متصل نیست؛ آیتم برای اولین فرصت در صف ماند."
+                elif allowed_at and allowed_at > _utc_now():
+                    why = f"فاصله امن انتشار باقی مانده: {_v2_remaining_text(allowed_at)}."
+                else:
+                    why = "قفل انتشار در دسترس نبود؛ وضعیت را در گزارش‌ها بررسی کن."
+                result_text = f"⏳ زمان آیتم روی اکنون تنظیم شد، اما هنوز منتشر نشده است. {why}"
+        else:
+            result_text = f"✅ زمان آیتم {qid[:8]} روی {delay_label} تنظیم شد.{approval_note}"
+        await self.send_text(chat_id, result_text)
+        await self.send_text(chat_id, "برای مشاهده شمارش معکوس به‌روز، صف را دوباره باز کن.", reply_markup=self._kb([[ ("🔄 مشاهده صف و زمان‌ها", "v2:queue"), ("🏠 داشبورد", "menu:home") ]]))
+    elif data.startswith("v2:queue_now:") or data.startswith("v2:queue_approve_now:"):
+        approve_now = data.startswith("v2:queue_approve_now:")
+        qid = data.split(":", 2)[2]
+        try:
+            qid = str(uuid.UUID(qid))
+        except (ValueError, TypeError, AttributeError):
+            await self.send_text(chat_id, "شناسه آیتم صف معتبر نیست.")
+            return
+        rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "id,status", "limit": "1"}) or []
+        if not rows:
+            await self.send_text(chat_id, "آیتم صف پیدا نشد یا حذف شده است.")
+            return
+        current_status = str(rows[0].get("status") or "")
+        if approve_now and current_status != "pending_approval":
+            await self.send_text(chat_id, "این آیتم دیگر منتظر تأیید نیست؛ برای جلوگیری از تأیید اشتباه تغییری انجام نشد.")
+            return
+        if not approve_now and current_status != "pending":
+            await self.send_text(chat_id, "فقط آیتم‌های تأییدشده و در انتظار انتشار را می‌توان فوری منتشر کرد.")
+            return
+        update_fields: Dict[str, Any] = {"scheduled_for": _iso_utc(), "error_message": "انتشار فوری توسط مدیر درخواست شد."}
+        if approve_now:
+            update_fields.update({"status": "pending", "approved_by": int(user_id), "approved_at": _iso_utc()})
+        await self.store.update_queue_item(qid, **update_fields)
+        if approve_now:
+            await suite.persistence.update_fingerprint_status(qid, "queued")
+        sent_count = await suite.dispatch_one(manual=True, queue_item_id=qid)
+        if sent_count:
+            await self.send_text(chat_id, f"✅ آیتم {qid[:8]} با موفقیت منتشر شد.")
+        else:
+            fresh_cfg = await self.store.get_settings()
+            allowed_at = _parse_utc(fresh_cfg.get("next_allowed_publish_at"))
+            if bool(fresh_cfg.get("emergency_stop")):
+                reason = "توقف اضطراری فعال است؛ آیتم در صف باقی ماند و ارسال نشد."
+            elif not self.userbot.is_connected:
+                reason = "حساب شخصی بله متصل نیست؛ زمان آیتم اکنون است و پس از اتصال قابل انتشار خواهد بود."
+            elif allowed_at and allowed_at > _utc_now():
+                reason = f"فاصله امن سراسری هنوز تمام نشده است؛ زمان باقی‌مانده {_v2_remaining_text(allowed_at)} است. آیتم برای اولین زمان مجاز در صف باقی ماند."
+            else:
+                reason = "در حال حاضر قفل انتشار آزاد نشد یا وضعیت صف تغییر کرده است؛ جزئیات را در گزارش‌ها بررسی کن."
+            await self.send_text(chat_id, f"⏳ درخواست انتشار فوری آیتم {qid[:8]} ثبت شد، اما هنوز ارسال نشده است. {reason}")
+        await self.send_text(chat_id, "برای مشاهده شمارش معکوس به‌روز، صف را دوباره باز کن.", reply_markup=self._kb([[ ("🔄 مشاهده صف و زمان‌ها", "v2:queue"), ("🏠 داشبورد", "menu:home") ]]))
     elif data.startswith("v2:queue_rewrite:"):
         qid = data.split(":", 2)[2]
         rows = await self.store._request("GET", "/bale_bot_publish_queue", params={"id": f"eq.{qid}", "select": "*", "limit": "1"}) or []
@@ -6716,6 +7102,32 @@ BaleControlBot._v2_export_backup = _v2_export_backup
 BaleControlBot._handle_callback = _v2_handle_callback_extended
 
 # Runtime attach and start V2 suite only after database connectivity is established.
+
+
+async def _supervise_background_service(
+    name: str,
+    factory: Callable[[], Coroutine[Any, Any, Any]],
+    stop_event: asyncio.Event,
+) -> None:
+    """Restart a failed polling/scheduler coroutine without taking the HTTP service down."""
+    delay = 2.0
+    while not stop_event.is_set():
+        try:
+            logger.info("Starting supervised background component: %s", name)
+            await factory()
+            if stop_event.is_set():
+                break
+            logger.error("Background component %s exited unexpectedly; restarting", name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background component %s crashed; it will be restarted", name)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        delay = min(30.0, delay * 2.0)
+    logger.info("Background component supervisor stopped: %s", name)
 
 
 async def run_service() -> None:
@@ -6760,56 +7172,59 @@ async def run_service() -> None:
             pass
 
     try:
+        # Bind the port immediately. Render can then reach /healthz even while external
+        # services (Supabase, Bale, AI providers) are still initializing or temporarily down.
+        await web_server.start()
+        web_started = True
+        logger.info("Render web endpoint is listening; liveness path is /healthz")
+
         await store.start()
         v2_ready = await v2_suite.bootstrap()
         if v2_ready:
             initial_cfg = await store.get_settings()
             logger.info(
-                "V2 ready: autopilot=%s, enabled_features=%s; first runs start immediately when autopilot is enabled",
+                "V2 ready: autopilot=%s, enabled_features=%s; due pipelines are serialized over the shared Bale client",
                 bool(initial_cfg.get("autopilot_enabled")),
                 [n for n in (1, 2, 3) if bool(initial_cfg.get(f"feature{n}_enabled"))],
             )
-        if not v2_ready:
-            logger.warning(
-                "V2 automation is disabled; V1 session data is untouched. Bootstrap detail: %s",
+        else:
+            logger.error(
+                "V2 automation is not ready. The HTTP liveness endpoint remains available. Bootstrap detail: %s",
                 v2_suite.last_bootstrap_error or "unknown",
             )
+
         recovered_queue = await store.recover_interrupted_queue_items()
         if recovered_queue:
-            logger.warning("Quarantined %d interrupted publish item(s) with uncertain delivery state; manual review prevents duplicates", recovered_queue)
+            logger.warning(
+                "Quarantined %d interrupted publish item(s) with uncertain delivery state; manual review prevents duplicates",
+                recovered_queue,
+            )
         await ai_engine.start()
-        await web_server.start()
-        web_started = True
 
-        await control_bot.sync_env_seed()
+        try:
+            await control_bot.sync_env_seed()
+        except Exception:
+            # A temporary Supabase issue should not immediately kill the Render web process.
+            logger.exception("Could not synchronize environment seed at startup; scheduler will retry database work")
         try:
             restored = await userbot.restore_from_supabase()
             if restored:
                 logger.info("Userbot session silently recovered from Supabase on startup.")
             else:
                 logger.info("No saved userbot session yet; awaiting admin onboarding/OTP via Control Bot.")
-        except Exception as exc:
-            logger.warning("Initial userbot session recovery encountered an issue: %s", exc)
+        except Exception:
+            logger.exception("Initial userbot session recovery failed; Control Bot and health endpoint will stay online")
 
-        bot_task = asyncio.create_task(control_bot.run_forever(), name="control_bot")
-        sched_task = asyncio.create_task(scheduler.run_forever(), name="scheduler")
+        bot_task = asyncio.create_task(
+            _supervise_background_service("control_bot", control_bot.run_forever, stop_event),
+            name="control_bot_supervisor",
+        )
+        sched_task = asyncio.create_task(
+            _supervise_background_service("scheduler", scheduler.run_forever, stop_event),
+            name="scheduler_supervisor",
+        )
         stop_wait_task = asyncio.create_task(stop_event.wait(), name="service_stop_wait")
-
-        watched = {bot_task, sched_task, stop_wait_task}
-        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-        if stop_wait_task not in done:
-            for finished in (bot_task, sched_task):
-                if finished in done and not finished.cancelled():
-                    error = finished.exception()
-                    if error is not None:
-                        logger.error(
-                            "Critical background service task %s stopped unexpectedly",
-                            finished.get_name(),
-                            exc_info=(type(error), error, error.__traceback__),
-                        )
-                    else:
-                        logger.error("Critical background service task %s exited unexpectedly", finished.get_name())
-            stop_event.set()
+        await stop_wait_task
 
     finally:
         logger.info("Flushing state and shutting down engines...")
