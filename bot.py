@@ -10,7 +10,6 @@ import json
 import logging
 import mimetypes
 import os
-import random
 import re
 import secrets
 import shutil
@@ -41,6 +40,13 @@ from PIL import Image
 
 logger = logging.getLogger("bale_automation")
 T = TypeVar("T")
+
+# One automatic cycle runs the enabled pipelines in order: 1 -> 2 -> 3.
+AUTOMATION_CYCLE_HOURS = 2
+# Feature 2 examines this many newest messages from each active copy-source channel.
+COPY_POSTS_PER_CHANNEL = 10
+# Minimum pause after a successful Feature 2 send before starting the next copy.
+COPY_POST_INTERVAL_SECONDS = 10.0
 
 
 _BALECLIENT_SCHEMA_SCANNED_MODULES: set[str] = set()
@@ -442,9 +448,6 @@ class Settings:
     freemodel_model: str
     groq_model: str
     mistral_model: str
-    feature1_interval_minutes: int
-    feature2_interval_minutes: int
-    feature3_interval_minutes: int
     post_spacing_seconds: int
     max_media_mb: int
     public_base_url: str = ""
@@ -532,9 +535,6 @@ def load_settings() -> Settings:
         freemodel_model=os.getenv("FREEMODEL_MODEL", "claude-haiku-5.5").strip() or "claude-haiku-5.5",
         groq_model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b",
         mistral_model=os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip() or "mistral-small-latest",
-        feature1_interval_minutes=max(10, int(_optional_int_env("FEATURE1_INTERVAL_MINUTES", 180) or 180)),
-        feature2_interval_minutes=max(10, int(_optional_int_env("FEATURE2_INTERVAL_MINUTES", 60) or 60)),
-        feature3_interval_minutes=max(30, int(_optional_int_env("FEATURE3_INTERVAL_MINUTES", 360) or 360)),
         post_spacing_seconds=max(60, int(_optional_int_env("POST_SPACING_SECONDS", 1200) or 1200)),
         max_media_mb=min(100, max(1, int(_optional_int_env("MAX_MEDIA_MB", 45) or 45))),
         public_base_url=public_base_url,
@@ -1381,6 +1381,54 @@ class AIEngine:
             if len(trimmed) >= max_items:
                 break
         return "\n".join(trimmed)
+
+    async def generate_custom_sentence(
+        self,
+        *,
+        channel_title: str = "",
+        channel_tag: str = "",
+        detected_niche: str = "",
+        post_context: str = "",
+    ) -> str:
+        """Create one concise Persian channel-branding sentence for the 1-in-10 rule."""
+        clean_tag = normalize_channel_tag(channel_tag) if channel_tag else ""
+        context = re.sub(r"\s+", " ", (post_context or "").strip())[:650]
+        system_prompt = (
+            "تو نویسنده و مدیر برند یک کانال فارسی در پیام‌رسان بله هستی. "
+            "فقط یک جمله کوتاه، طبیعی، اختصاصی و غیرتکراری فارسی بنویس که بتوان آن را "
+            "در انتهای یک پست منتشرشده قرار داد و مخاطب را محترمانه به دنبال‌کردن کانال دعوت کند. "
+            "ادعای ساختگی، اغراق، هشتگ، توضیح اضافه، گیومه و چند گزینه ننویس. فقط همان یک جمله را برگردان."
+        )
+        user_prompt = (
+            f"نام کانال: {channel_title or 'کانال فارسی'}\n"
+            f"شناسه کانال: {clean_tag or 'در دسترس نیست'}\n"
+            f"حوزه فعالیت: {detected_niche or 'عمومی'}\n"
+            f"زمینه پست (فقط برای هماهنگی لحن): {context or 'بدون متن نمونه'}\n\n"
+            "یک جمله حداکثر ۱۵۰ نویسه‌ای بنویس. اگر شناسه کانال موجود است، آن را دقیقاً یک بار و طبیعی در جمله بیاور."
+        )
+        response = await self.generate_with_failover(
+            system_prompt,
+            user_prompt,
+            prefer_search=False,
+            temperature=0.8,
+            max_tokens=140,
+        )
+        sentence = re.sub(r"\s+", " ", (response.text or "").strip())
+        sentence = re.sub(r"^(?:جمله(?: اختصاصی| پیشنهادی)?\s*[:：]\s*)", "", sentence, flags=re.IGNORECASE)
+        sentence = sentence.strip(" \t\r\n\"'«»`*_-")
+        if not sentence:
+            raise AIEngineError("AI returned an empty custom sentence")
+
+        # Keep only the first sentence if the model adds an explanation or alternatives.
+        parts = re.split(r"(?<=[.!؟])\s+", sentence, maxsplit=1)
+        sentence = parts[0].strip()
+        if clean_tag and clean_tag.casefold() not in sentence.casefold():
+            terminal_punctuation = sentence[-1] if sentence and sentence[-1] in ".!?؟؛" else ""
+            sentence_body = sentence[:-1].rstrip() if terminal_punctuation else sentence
+            sentence = f"{sentence_body} {clean_tag}{terminal_punctuation}"
+        if len(sentence) > 180:
+            sentence = sentence[:177].rsplit(" ", 1)[0].rstrip(" .!؟؛") + "…"
+        return sentence
 
     async def generate_original_posts_from_inspiration(
         self,
@@ -2701,8 +2749,7 @@ class PipelineOrchestrator:
 
                 target_id = await self._ensure_target_channel_id(cfg)
                 my_tag = normalize_channel_tag(cfg.get("my_channel_tag") or "")
-                custom_sentence = cfg.get("custom_sentence") or ""
-
+                custom_sentence = str(cfg.get("custom_sentence") or "").strip()
                 channels = await self.store.list_channels("copy_source", active_only=True)
                 if not channels:
                     msg = "هیچ کانالی در لیست «کانال‌های کپی» ثبت نشده است."
@@ -2711,70 +2758,163 @@ class PipelineOrchestrator:
 
                 published_count = 0
                 sentence_applied_count = 0
+                inspected_count = 0
+                last_publish_completed_at: Optional[float] = None
+                loop = asyncio.get_running_loop()
 
+                # Process every configured active source channel, in registration order.
+                # The reader returns chronological order; slicing protects against APIs
+                # that return more rows than requested while keeping only the newest 10.
                 for ch in channels:
+                    channel_ref = str(ch.get("channel_ref") or "شناسه نامشخص")
                     try:
                         cid = ch.get("channel_id")
                         if not cid:
-                            resolved = await self.userbot.resolve_channel(ch["channel_ref"], auto_join=True)
+                            resolved = await self.userbot.resolve_channel(channel_ref, auto_join=True)
                             cid = resolved.channel_id
                             await self.store.add_channel(
                                 "copy_source",
-                                ch["channel_ref"],
+                                channel_ref,
                                 channel_id=cid,
                                 channel_username=resolved.username,
                                 channel_title=resolved.title,
                             )
                         cid = int(cid)
                         processed_ids = await self.store.get_processed_message_ids("feature2", cid)
-                        msgs = await self.userbot.read_channel_messages(cid, limit=10)
-                        source_unames = [ch.get("channel_username") or "", ch.get("channel_ref") or ""]
+                        msgs = await self.userbot.read_channel_messages(
+                            cid,
+                            limit=COPY_POSTS_PER_CHANNEL,
+                        )
+                        msgs = msgs[-COPY_POSTS_PER_CHANNEL:]
+                        inspected_count += len(msgs)
+                        source_unames = [ch.get("channel_username") or "", channel_ref]
+                    except Exception as ch_exc:
+                        await self.store.add_log(
+                            "ERROR",
+                            "feature2",
+                            f"خطا در آماده‌سازی کانال کپی {channel_ref}",
+                            str(ch_exc),
+                        )
+                        continue
 
-                        for m in msgs:
-                            if m.message_id in processed_ids:
-                                continue
+                    # A failure on one post must not prevent the remaining recent posts
+                    # from this channel, nor any subsequent source channel, from running.
+                    for m in msgs:
+                        if m.message_id in processed_ids:
+                            continue
 
-                            raw_text = self._extract_message_text(m)
-                            has_media = getattr(m, "document", None) is not None
-                            if not raw_text and not has_media:
+                        raw_text = self._extract_message_text(m)
+                        has_media = getattr(m, "document", None) is not None
+                        if not raw_text and not has_media:
+                            try:
                                 await self.store.mark_post_processed("feature2", cid, m.message_id, m.date)
-                                continue
+                                processed_ids.add(m.message_id)
+                            except Exception as mark_exc:
+                                await self.store.add_log(
+                                    "WARNING",
+                                    "feature2",
+                                    f"ثبت پیام خالی به‌عنوان پردازش‌شده ناموفق بود: {channel_ref}/{m.message_id}",
+                                    str(mark_exc),
+                                )
+                            continue
 
+                        try:
                             sanitized = sanitize_and_rebrand_text(
-                                raw_text, my_channel_tag=my_tag, extra_source_usernames=source_unames
+                                raw_text,
+                                my_channel_tag=my_tag,
+                                extra_source_usernames=source_unames,
                             )
 
+                            # Keep the counter + send operation serialized. The AI sentence
+                            # is generated only when the next global copy number reaches a
+                            # multiple of ten and no manual/previously generated sentence exists.
                             async with self.store._copy_counter_lock:
                                 next_counter = await self.store.get_copy_counter() + 1
+                                active_sentence = custom_sentence
+                                if next_counter % 10 == 0 and not active_sentence:
+                                    try:
+                                        active_sentence = await self.ai.generate_custom_sentence(
+                                            channel_title=cfg.get("target_channel_title") or "",
+                                            channel_tag=my_tag,
+                                            detected_niche=cfg.get("detected_niche") or "",
+                                            post_context=sanitized,
+                                        )
+                                        if active_sentence:
+                                            await self.store.update_settings(custom_sentence=active_sentence)
+                                            custom_sentence = active_sentence
+                                            await self.store.add_log(
+                                                "INFO",
+                                                "feature2",
+                                                "جمله اختصاصی توسط هوش مصنوعی ساخته و ذخیره شد.",
+                                                active_sentence,
+                                            )
+                                    except Exception as ai_exc:
+                                        # Do not block copying because an optional AI phrase failed.
+                                        logger.warning("AI custom sentence generation failed: %s", ai_exc)
+                                        await self.store.add_log(
+                                            "WARNING",
+                                            "feature2",
+                                            "ساخت جمله اختصاصی با هوش مصنوعی ناموفق بود؛ کپی بدون جمله ادامه می‌یابد.",
+                                            str(ai_exc),
+                                        )
+                                        active_sentence = custom_sentence
+
                                 final_text, applied = apply_one_in_ten_sentence(
-                                    sanitized, post_number=next_counter, custom_sentence=custom_sentence
+                                    sanitized,
+                                    post_number=next_counter,
+                                    custom_sentence=active_sentence,
                                 )
+
+                                # Enforce at least 10 seconds between successful post sends,
+                                # including across channel boundaries.
+                                if last_publish_completed_at is not None:
+                                    elapsed = loop.time() - last_publish_completed_at
+                                    wait_seconds = COPY_POST_INTERVAL_SECONDS - elapsed
+                                    if wait_seconds > 0:
+                                        logger.info(
+                                            "Feature 2 fixed publish spacing: %.1fs",
+                                            wait_seconds,
+                                        )
+                                        await asyncio.sleep(wait_seconds)
 
                                 if has_media:
                                     await self.userbot.repost_media_message(m, target_id, final_text)
                                 else:
                                     await self.userbot.send_text_post(target_id, final_text)
 
+                                last_publish_completed_at = loop.time()
                                 await self.store.update_settings(copy_counter=next_counter)
 
+                            await self.store.mark_post_processed(
+                                "feature2",
+                                cid,
+                                m.message_id,
+                                m.date,
+                                compute_content_hash(final_text),
+                            )
+                            processed_ids.add(m.message_id)
+                            published_count += 1
                             if applied:
                                 sentence_applied_count += 1
 
-                            await self.store.mark_post_processed(
-                                "feature2", cid, m.message_id, m.date, compute_content_hash(final_text)
+                        except Exception as post_exc:
+                            await self.store.add_log(
+                                "ERROR",
+                                "feature2",
+                                f"خطا در انتشار پیام {m.message_id} از کانال {channel_ref}",
+                                str(post_exc),
                             )
-                            published_count += 1
-
-                            delay = random.uniform(120.0, 180.0)
-                            logger.info("Feature 2 anti-spam pacing sleep: %.1fs", delay)
-                            await asyncio.sleep(delay)
-
-                    except Exception as ch_exc:
-                        await self.store.add_log("ERROR", "feature2", f"خطا در کپی از کانال {ch.get('channel_ref', 'شناسه نامشخص')}", str(ch_exc))
+                            logger.exception(
+                                "Feature 2 failed to publish message %s from %s",
+                                m.message_id,
+                                channel_ref,
+                            )
+                            continue
 
                 status = (
-                    f"موفق: {published_count} پست کپی و پاک‌سازی شد "
-                    f"(جمله اختصاصی در {sentence_applied_count} مورد درج شد)."
+                    f"بررسی {inspected_count} پیام از {len(channels)} کانال (حداکثر {COPY_POSTS_PER_CHANNEL} پیام آخر هر کانال) انجام شد؛ "
+                    f"{published_count} پست با حداقل فاصله ثابت {int(COPY_POST_INTERVAL_SECONDS)} ثانیه منتشر شد. "
+                    f"جمله اختصاصی در {sentence_applied_count} پست درج شد."
                 )
                 await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status)
                 await self.store.add_log("INFO", "feature2", status)
@@ -2966,58 +3106,149 @@ class AutomationScheduler:
         self.userbot = userbot
         self.orchestrator = orchestrator
         self._stop_event = asyncio.Event()
-        self._tasks: set[asyncio.Task] = set()
-
-    def _spawn(self, coro) -> None:
-        task = asyncio.create_task(coro)
-        self._tasks.add(task)
-
-        def _on_done(done: asyncio.Task) -> None:
-            self._tasks.discard(done)
-            if done.cancelled():
-                return
-            try:
-                exc = done.exception()
-            except asyncio.CancelledError:
-                return
-            if exc is not None:
-                logger.error("Unhandled scheduled pipeline task error", exc_info=(type(exc), exc, exc.__traceback__))
-
-        task.add_done_callback(_on_done)
+        self._cycle_task: Optional[asyncio.Task] = None
+        self._next_cycle_at: Optional[datetime] = None
 
     @staticmethod
-    def _is_due(last_run_iso: Optional[str], interval_minutes: int) -> bool:
-        if not last_run_iso:
-            return True
+    def _parse_run_time(value: Optional[str]) -> Optional[datetime]:
+        if not value:
+            return None
         try:
-            last_dt = datetime.fromisoformat(last_run_iso.replace("Z", "+00:00"))
-            return datetime.now(timezone.utc) >= last_dt + timedelta(minutes=interval_minutes)
-        except Exception:
-            return True
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    def _initial_cycle_time(self, cfg: Dict[str, Any]) -> datetime:
+        """Resume the 2-hour cadence from the most recent enabled feature run."""
+        last_runs = []
+        for num in (1, 2, 3):
+            if not cfg.get(f"feature{num}_enabled"):
+                continue
+            parsed = self._parse_run_time(cfg.get(f"last_run_f{num}"))
+            if parsed is not None:
+                last_runs.append(parsed)
+        if not last_runs:
+            return datetime.now(timezone.utc)
+        return max(last_runs) + timedelta(hours=AUTOMATION_CYCLE_HOURS)
+
+    async def _run_automatic_cycle(self) -> None:
+        """Run enabled features strictly in order 1, 2, then 3; never in parallel."""
+        cycle_started = datetime.now(timezone.utc)
+        logger.info("Starting automatic feature cycle (1 -> 2 -> 3).")
+        await self.store.add_log(
+            "INFO",
+            "scheduler",
+            "چرخه خودکار دو ساعته آغاز شد؛ ویژگی‌های روشن به ترتیب ۱، ۲ و ۳ اجرا می‌شوند.",
+        )
+
+        feature_steps = (
+            (1, "feature1_enabled", self.orchestrator.run_feature_1),
+            (2, "feature2_enabled", self.orchestrator.run_feature_2),
+            (3, "feature3_enabled", self.orchestrator.run_feature_3),
+        )
+        outcomes: List[str] = []
+        for feature_num, setting_key, runner in feature_steps:
+            if self._stop_event.is_set():
+                break
+            try:
+                # Read current flags immediately before each step so an administrator
+                # can disable a not-yet-started feature while the cycle is in progress.
+                cfg = await self.store.get_settings()
+                if not cfg.get(setting_key):
+                    outcomes.append(f"ویژگی {feature_num}: خاموش و رد شد")
+                    continue
+                if self.orchestrator.is_running(feature_num):
+                    outcomes.append(f"ویژگی {feature_num}: از قبل در حال اجرا بود")
+                    logger.warning(
+                        "Automatic cycle skipped feature %d because it was already running manually.",
+                        feature_num,
+                    )
+                    continue
+
+                result = await runner(manual=False)
+                outcomes.append(f"ویژگی {feature_num}: {str(result)[:350]}")
+                logger.info("Automatic cycle feature %d finished: %s", feature_num, result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A failure in one pipeline must not block the next pipeline in this cycle.
+                error_text = str(exc)[:500]
+                outcomes.append(f"ویژگی {feature_num}: خطا - {error_text}")
+                logger.exception("Automatic cycle feature %d failed", feature_num)
+                try:
+                    await self.store.update_settings(
+                        **{
+                            f"last_run_f{feature_num}": datetime.now(timezone.utc).isoformat(),
+                            f"last_status_f{feature_num}": f"خطا در چرخه خودکار: {error_text}",
+                        }
+                    )
+                    await self.store.add_log(
+                        "ERROR",
+                        "scheduler",
+                        f"اجرای خودکار ویژگی {feature_num} با خطا مواجه شد.",
+                        error_text,
+                    )
+                except Exception:
+                    logger.exception("Could not persist automatic-cycle failure for feature %d", feature_num)
+
+        summary = " | ".join(outcomes) if outcomes else "هیچ ویژگی فعالی برای اجرا وجود نداشت."
+        await self.store.add_log(
+            "INFO",
+            "scheduler",
+            "چرخه خودکار ویژگی‌ها پایان یافت.",
+            f"شروع: {cycle_started.isoformat()} | {summary}",
+        )
+        logger.info("Automatic feature cycle finished: %s", summary)
 
     async def run_forever(self) -> None:
-        logger.info("AutomationScheduler started.")
-        tick = 0
+        logger.info(
+            "AutomationScheduler started: one sequential 1->2->3 cycle every %d hours.",
+            AUTOMATION_CYCLE_HOURS,
+        )
         while not self._stop_event.is_set():
             try:
                 if self.userbot.is_authenticated:
-                    await self.orchestrator.process_due_queue_once()
+                    # Do not let queued Feature 1/3 posts interleave with Feature 2's
+                    # controlled 10-second copy stream.
+                    if not self.orchestrator.is_running(2):
+                        await self.orchestrator.process_due_queue_once()
 
-                    if tick % 3 == 0:
-                        cfg = await self.store.get_settings()
-                        if cfg.get("target_channel_ref"):
-                            if cfg.get("feature1_enabled") and not self.orchestrator.is_running(1):
-                                if self._is_due(cfg.get("last_run_f1"), self.settings.feature1_interval_minutes):
-                                    self._spawn(self.orchestrator.run_feature_1(manual=False))
+                    cfg = await self.store.get_settings()
+                    has_enabled_feature = any(
+                        cfg.get(f"feature{num}_enabled") for num in (1, 2, 3)
+                    )
+                    if cfg.get("target_channel_ref") and has_enabled_feature:
+                        if self._next_cycle_at is None:
+                            self._next_cycle_at = self._initial_cycle_time(cfg)
 
-                            if cfg.get("feature2_enabled") and not self.orchestrator.is_running(2):
-                                if self._is_due(cfg.get("last_run_f2"), self.settings.feature2_interval_minutes):
-                                    self._spawn(self.orchestrator.run_feature_2(manual=False))
+                        if self._cycle_task is not None and self._cycle_task.done():
+                            # Retrieve any unexpected task exception before releasing the ref.
+                            try:
+                                self._cycle_task.result()
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception:
+                                logger.exception("Automatic feature cycle task exited unexpectedly")
+                            self._cycle_task = None
 
-                            if cfg.get("feature3_enabled") and not self.orchestrator.is_running(3):
-                                if self._is_due(cfg.get("last_run_f3"), self.settings.feature3_interval_minutes):
-                                    self._spawn(self.orchestrator.run_feature_3(manual=False))
-                tick += 1
+                        now = datetime.now(timezone.utc)
+                        if self._cycle_task is None and now >= self._next_cycle_at:
+                            # Set the next due time at cycle start. A slow cycle is never
+                            # overlapped; if it runs longer than two hours, the next cycle
+                            # starts as soon as this one has completed.
+                            self._next_cycle_at = now + timedelta(hours=AUTOMATION_CYCLE_HOURS)
+                            self._cycle_task = asyncio.create_task(
+                                self._run_automatic_cycle(),
+                                name="automatic_feature_cycle",
+                            )
+                    elif not has_enabled_feature:
+                        self._next_cycle_at = None
+                else:
+                    logger.debug("Automatic feature cycle paused: Bale userbot is not authenticated.")
+
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -3030,10 +3261,11 @@ class AutomationScheduler:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        for task in list(self._tasks):
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._cycle_task is not None:
+            if not self._cycle_task.done():
+                self._cycle_task.cancel()
+            await asyncio.gather(self._cycle_task, return_exceptions=True)
+            self._cycle_task = None
         logger.info("AutomationScheduler stopped.")
 
 
@@ -3214,9 +3446,10 @@ class BaleControlBot:
             f"🆔 آیدی جایگزین: {cfg.get('my_channel_tag') or 'تنظیم نشده'}\n"
             f"🎯 نیش تشخیص‌داده‌شده: {cfg.get('detected_niche') or 'هنوز تحلیل نشده'}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"💡 ویژگی ۱ (الهام و تولید ۳ ساعته): {f1_icon} | کانال‌ها: {insp_count}\n"
-            f"📋 ویژگی ۲ (کپی هوشمند ۱ ساعته): {f2_icon} | کانال‌ها: {copy_count}\n"
+            f"💡 ویژگی ۱ (الهام و تولید): {f1_icon} | کانال‌ها: {insp_count}\n"
+            f"📋 ویژگی ۲ (کپی هوشمند): {f2_icon} | کانال‌ها: {copy_count}\n"
             f"🕵️ ویژگی ۳ (تحلیل رقبا): {f3_icon} | رقبا: {comp_count}\n"
+            f"⏱ چرخه خودکار: هر {AUTOMATION_CYCLE_HOURS} ساعت، ویژگی‌های روشن به ترتیب ۱ ← ۲ ← ۳\n"
             f"⏳ صف انتشار زمان‌بندی‌شده: {pending_q} پست\n"
             f"🔢 شمارنده جمله اختصاصی (۱ در ۱۰): {copy_counter} (تا درج بعدی: {rem_to_10} پست)"
         )
@@ -3289,12 +3522,13 @@ class BaleControlBot:
             f"• کانال هدف فعلی: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
             f"• عنوان شناسایی‌شده: {cfg.get('target_channel_title') or '—'}\n"
             f"• آیدی کانال شما (برای جایگزینی در پست‌ها): {cfg.get('my_channel_tag') or 'تنظیم نشده'}\n"
-            f"• جمله اختصاصی (هر ۱۰ پست کپی یک‌بار):\n{cfg.get('custom_sentence') or 'تنظیم نشده'}\n"
+            f"• جمله اختصاصی (هر ۱۰ پست کپی یک‌بار):\n{cfg.get('custom_sentence') or 'هنوز ساخته نشده؛ هوش مصنوعی هنگام نیاز آن را می‌سازد'}\n"
         )
         kb = self._kb([
             [("✏️ تنظیم/تغییر کانال هدف", "ask:target_channel")],
             [("🆔 تنظیم آیدی کانال شما (@id)", "ask:my_tag")],
-            [("📝 تنظیم جمله اختصاصی (۱ در ۱۰)", "ask:custom_sentence")],
+            [("🤖 ساخت/جایگزینی جمله با هوش مصنوعی", "sentence:generate_ai")],
+            [("✏️ تنظیم دستی جمله اختصاصی", "ask:custom_sentence")],
             [("🔙 بازگشت به داشبورد", "menu:home")],
         ])
         await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
@@ -3346,10 +3580,11 @@ class BaleControlBot:
         text = (
             "🎛 مدیریت وضعیت و اجرای پایپ‌لاین‌ها\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"1️⃣ ویژگی ۱ (الهام و تولید محتوای هوشمند - هر ۳ ساعت): {f1}\n"
+            f"⏱ اجرای خودکار: هر {AUTOMATION_CYCLE_HOURS} ساعت؛ ویژگی‌های روشن به ترتیب ۱ ← ۲ ← ۳\n\n"
+            f"1️⃣ ویژگی ۱ (الهام و تولید محتوای هوشمند): {f1}\n"
             f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f1'))}\n"
             f"   نتیجه: {cfg.get('last_status_f1') or '—'}\n\n"
-            f"2️⃣ ویژگی ۲ (کپی با رسانه و پاک‌سازی آیدی - هر ۱ ساعت): {f2}\n"
+            f"2️⃣ ویژگی ۲ (کپی ۱۰ پیام آخر هر کانال با فاصله ۱۰ ثانیه): {f2}\n"
             f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f2'))}\n"
             f"   نتیجه: {cfg.get('last_status_f2') or '—'}\n\n"
             f"3️⃣ ویژگی ۳ (تحلیل رقبا و محتوای رقابتی): {f3}\n"
@@ -3876,6 +4111,28 @@ class BaleControlBot:
             await self._render_logs_menu(chat_id, errors_only=False, message_id=message_id)
         elif data == "logs:errors":
             await self._render_logs_menu(chat_id, errors_only=True, message_id=message_id)
+
+        elif data == "sentence:generate_ai":
+            cfg = await self.store.get_settings()
+            await self.send_text(chat_id, "🤖 در حال ساخت جمله اختصاصی متناسب با کانال شما توسط هوش مصنوعی...")
+            try:
+                generated_sentence = await self.orchestrator.ai.generate_custom_sentence(
+                    channel_title=cfg.get("target_channel_title") or cfg.get("target_channel_ref") or "",
+                    channel_tag=cfg.get("my_channel_tag") or "",
+                    detected_niche=cfg.get("detected_niche") or "",
+                )
+                await self.store.update_settings(custom_sentence=generated_sentence)
+                await self.store.add_log(
+                    "INFO",
+                    "auth_settings",
+                    "جمله اختصاصی با درخواست مدیر توسط هوش مصنوعی ساخته/جایگزین شد.",
+                    generated_sentence,
+                )
+                await self.send_text(chat_id, f"✅ جمله اختصاصی ذخیره شد:\n\n{generated_sentence}")
+            except Exception as sentence_exc:
+                logger.exception("Could not generate AI custom sentence")
+                await self.send_text(chat_id, f"❌ ساخت جمله اختصاصی ناموفق بود: {sentence_exc}")
+            await self._render_target_menu(chat_id, message_id)
 
         elif data.startswith("ask:"):
             target = data.split(":", 1)[1]
