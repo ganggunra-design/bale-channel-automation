@@ -2751,10 +2751,7 @@ class PipelineOrchestrator:
                 my_tag = normalize_channel_tag(cfg.get("my_channel_tag") or "")
                 custom_sentence = str(cfg.get("custom_sentence") or "").strip()
                 channels = await self.store.list_channels("copy_source", active_only=True)
-                if not channels:
-                    msg = "هیچ کانالی در لیست «کانال‌های کپی» ثبت نشده است."
-                    await self.store.update_settings(last_run_f2=now_iso, last_status_f2=msg)
-                    return msg
+                # An empty source list is also eligible for AI discovery below.
 
                 published_count = 0
                 sentence_applied_count = 0
@@ -2878,7 +2875,15 @@ class PipelineOrchestrator:
                                         await asyncio.sleep(wait_seconds)
 
                                 if has_media:
-                                    await self.userbot.repost_media_message(m, target_id, final_text)
+                                    # Media posts intentionally discard the source caption entirely.
+                                    # Keep only our own branding sentence and channel identifier.
+                                    brand_parts = []
+                                    if active_sentence:
+                                        brand_parts.append(str(active_sentence).strip())
+                                    if my_tag and my_tag not in " ".join(brand_parts):
+                                        brand_parts.append(my_tag)
+                                    media_caption = "\n".join(part for part in brand_parts if part)
+                                    await self.userbot.repost_media_message(m, target_id, media_caption)
                                 else:
                                     await self.userbot.send_text_post(target_id, final_text)
 
@@ -2911,10 +2916,65 @@ class PipelineOrchestrator:
                             )
                             continue
 
+                discovered_copy_channels = 0
+                if published_count == 0:
+                    # No fresh copyable posts: ask AI for more channels in the same niche.
+                    try:
+                        niche = str(cfg.get("detected_niche") or cfg.get("target_channel_title") or "عمومی").strip()
+                        keywords = [niche]
+                        candidates = await self.ai.discover_competitor_candidates_via_web(
+                            niche_title=niche,
+                            keywords=keywords,
+                            exclude_username=my_tag,
+                        )
+                        known_refs = {
+                            str(item.get("channel_ref") or "").strip().lower()
+                            for item in channels
+                        }
+                        known_ids = {
+                            int(item["channel_id"]) for item in channels
+                            if item.get("channel_id") is not None
+                        }
+                        for candidate in candidates[:15]:
+                            try:
+                                resolved = await self.userbot.resolve_channel(candidate, auto_join=True)
+                                if not resolved.is_channel or int(resolved.channel_id) == int(target_id):
+                                    continue
+                                normalized_ref = (f"@{resolved.username}" if resolved.username else str(resolved.channel_id)).lower()
+                                if normalized_ref in known_refs or int(resolved.channel_id) in known_ids:
+                                    continue
+                                await self.store.add_channel(
+                                    "copy_source",
+                                    normalized_ref,
+                                    channel_id=resolved.channel_id,
+                                    channel_username=resolved.username,
+                                    channel_title=resolved.title,
+                                    notes=f"پیشنهاد هوش مصنوعی بر اساس موضوع: {niche}",
+                                )
+                                known_refs.add(normalized_ref)
+                                known_ids.add(int(resolved.channel_id))
+                                discovered_copy_channels += 1
+                            except Exception as candidate_exc:
+                                logger.debug("Skipping AI copy-source candidate %s: %s", candidate, candidate_exc)
+                        if discovered_copy_channels:
+                            await self.store.add_log(
+                                "INFO", "feature2",
+                                f"هوش مصنوعی {discovered_copy_channels} کانال مرتبط جدید برای فهرست کپی پیدا و اضافه کرد.",
+                                niche,
+                            )
+                    except Exception as discovery_exc:
+                        logger.warning("AI copy-source discovery failed: %s", discovery_exc)
+                        await self.store.add_log(
+                            "WARNING", "feature2",
+                            "یافتن کانال‌های جایگزین برای کپی ناموفق بود.",
+                            str(discovery_exc),
+                        )
+
                 status = (
                     f"بررسی {inspected_count} پیام از {len(channels)} کانال (حداکثر {COPY_POSTS_PER_CHANNEL} پیام آخر هر کانال) انجام شد؛ "
                     f"{published_count} پست با حداقل فاصله ثابت {int(COPY_POST_INTERVAL_SECONDS)} ثانیه منتشر شد. "
-                    f"جمله اختصاصی در {sentence_applied_count} پست درج شد."
+                    f"جمله اختصاصی در {sentence_applied_count} پست درج شد. "
+                    f"کانال مرتبط جدید اضافه‌شده: {discovered_copy_channels}."
                 )
                 await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status)
                 await self.store.add_log("INFO", "feature2", status)
@@ -2947,14 +3007,19 @@ class PipelineOrchestrator:
                 target_msgs = await self.userbot.read_channel_messages(target_id, limit=20)
                 sample_texts = [t for t in (self._extract_message_text(m) for m in target_msgs) if t]
 
-                niche_data = await self.ai.infer_channel_niche(
-                    channel_title=info.title, channel_about=info.about, recent_posts=sample_texts
-                )
-                if not isinstance(niche_data, dict):
-                    niche_data = {}
-                niche_title = str(niche_data.get("niche_title") or cfg.get("detected_niche") or info.title).strip()
+                if cfg.get("detected_niche_manual") and cfg.get("detected_niche"):
+                    niche_title = str(cfg.get("detected_niche")).strip()
+                    niche_data = {"niche_title": niche_title, "search_keywords": [niche_title]}
+                else:
+                    niche_data = await self.ai.infer_channel_niche(
+                        channel_title=info.title, channel_about=info.about, recent_posts=sample_texts
+                    )
+                    if not isinstance(niche_data, dict):
+                        niche_data = {}
+                    niche_title = str(niche_data.get("niche_title") or cfg.get("detected_niche") or info.title).strip()
+                    await self.store.update_settings(detected_niche=niche_title)
                 keywords = coerce_string_list(niche_data.get("search_keywords"), limit=10) or [niche_title]
-                await self.store.update_settings(detected_niche=niche_title, target_channel_title=info.title)
+                await self.store.update_settings(target_channel_title=info.title)
 
                 candidates = await self.ai.discover_competitor_candidates_via_web(
                     niche_title=niche_title,
@@ -3521,12 +3586,16 @@ class BaleControlBot:
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"• کانال هدف فعلی: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
             f"• عنوان شناسایی‌شده: {cfg.get('target_channel_title') or '—'}\n"
+            f"• موضوع کانال: {cfg.get('detected_niche') or 'هنوز مشخص نشده'} "
+            f"({'دستی' if cfg.get('detected_niche_manual') else 'خودکار'})\n"
             f"• آیدی کانال شما (برای جایگزینی در پست‌ها): {cfg.get('my_channel_tag') or 'تنظیم نشده'}\n"
             f"• جمله اختصاصی (هر ۱۰ پست کپی یک‌بار):\n{cfg.get('custom_sentence') or 'هنوز ساخته نشده؛ هوش مصنوعی هنگام نیاز آن را می‌سازد'}\n"
         )
         kb = self._kb([
             [("✏️ تنظیم/تغییر کانال هدف", "ask:target_channel")],
             [("🆔 تنظیم آیدی کانال شما (@id)", "ask:my_tag")],
+            [("🎯 ویرایش دستی موضوع کانال", "ask:detected_niche")],
+            [("🤖 بازگشت موضوع به تشخیص خودکار", "niche:auto")],
             [("🤖 ساخت/جایگزینی جمله با هوش مصنوعی", "sentence:generate_ai")],
             [("✏️ تنظیم دستی جمله اختصاصی", "ask:custom_sentence")],
             [("🔙 بازگشت به داشبورد", "menu:home")],
@@ -3562,7 +3631,8 @@ class BaleControlBot:
 
         rows: List[List[tuple[str, str]]] = [[("➕ افزودن کانال جدید", f"ask:add_{feature_type}")]]
         if feature_type == "competitor":
-            rows.append([("🔍 کشف خودکار نیش و رقبا اکنون", "run:3")])
+            rows.append([("🔎 فقط پیدا کردن و افزودن رقیب‌های جدید", "discover:competitors")])
+            rows.append([("🚀 اجرای کامل ویژگی ۳", "run:3")])
 
         for ch in channels[:12]:
             label = ch.get("channel_title") or ch["channel_ref"]
@@ -4006,6 +4076,19 @@ class BaleControlBot:
             await self._render_target_menu(chat_id)
             return
 
+        if state == "detected_niche":
+            self._input_state = None
+            niche = re.sub(r"\s+", " ", text).strip()[:160]
+            if len(niche) < 2:
+                await self.send_text(chat_id, "❌ موضوع واردشده خیلی کوتاه است. لطفاً موضوع دقیق‌تری بفرستید.")
+                self._input_state = "detected_niche"
+                return
+            await self.store.update_settings(detected_niche=niche, detected_niche_manual=True)
+            await self.store.add_log("INFO", "settings", "موضوع کانال به‌صورت دستی توسط مدیر تغییر کرد.", niche)
+            await self.send_text(chat_id, f"✅ موضوع کانال روی «{niche}» تنظیم شد و تشخیص خودکار تا زمان تغییر بعدی غیرفعال است.")
+            await self._render_target_menu(chat_id)
+            return
+
         if state and state.startswith("add_"):
             feature_type = state[4:]
             self._input_state = None
@@ -4112,6 +4195,55 @@ class BaleControlBot:
         elif data == "logs:errors":
             await self._render_logs_menu(chat_id, errors_only=True, message_id=message_id)
 
+        elif data == "niche:auto":
+            await self.store.update_settings(detected_niche_manual=False)
+            await self.send_text(chat_id, "✅ تشخیص خودکار موضوع دوباره فعال شد؛ در اجرای بعدی ویژگی ۳ موضوع را تحلیل می‌کند.")
+            await self._render_target_menu(chat_id, message_id)
+
+        elif data == "discover:competitors":
+            await self.send_text(chat_id, "🔎 هوش مصنوعی در حال جست‌وجوی کانال‌های رقیب و اعتبارسنجی آن‌ها در بله است...")
+            try:
+                cfg_now = await self.store.get_settings()
+                target_id = await self.orchestrator._ensure_target_channel_id(cfg_now)
+                target_info = await self.orchestrator.userbot.get_channel_info(target_id)
+                niche = str(cfg_now.get("detected_niche") or target_info.title or "عمومی").strip()
+                if not cfg_now.get("detected_niche") and not cfg_now.get("detected_niche_manual"):
+                    recent = await self.orchestrator.userbot.read_channel_messages(target_id, limit=15)
+                    sample = [self.orchestrator._extract_message_text(m) for m in recent]
+                    inferred = await self.orchestrator.ai.infer_channel_niche(target_info.title, target_info.about, sample)
+                    niche = str(inferred.get("niche_title") or niche).strip()
+                    await self.store.update_settings(detected_niche=niche)
+                candidates = await self.orchestrator.ai.discover_competitor_candidates_via_web(
+                    niche_title=niche, keywords=[niche],
+                    exclude_username=target_info.username or cfg_now.get("my_channel_tag") or "",
+                )
+                existing = await self.store.list_channels("competitor", active_only=True)
+                known_refs = {str(x.get("channel_ref") or "").lower() for x in existing}
+                known_ids = {int(x["channel_id"]) for x in existing if x.get("channel_id") is not None}
+                added = 0
+                for candidate in candidates[:30]:
+                    try:
+                        resolved = await self.orchestrator.userbot.resolve_channel(candidate, auto_join=False)
+                        if not resolved.is_channel or int(resolved.channel_id) == int(target_id):
+                            continue
+                        ref = f"@{resolved.username}" if resolved.username else str(resolved.channel_id)
+                        if ref.lower() in known_refs or int(resolved.channel_id) in known_ids:
+                            continue
+                        await self.store.add_channel(
+                            "competitor", ref, channel_id=resolved.channel_id,
+                            channel_username=resolved.username, channel_title=resolved.title,
+                            notes=f"کشف خودکار بر اساس موضوع: {niche}",
+                        )
+                        known_refs.add(ref.lower()); known_ids.add(int(resolved.channel_id)); added += 1
+                    except Exception as candidate_exc:
+                        logger.debug("Skipping competitor candidate %s: %s", candidate, candidate_exc)
+                await self.store.add_log("INFO", "feature3", f"کشف دستی رقبا: {added} کانال جدید اضافه شد.", niche)
+                await self.send_text(chat_id, f"✅ جست‌وجوی رقبا تمام شد. {added} کانال جدید مرتبط با موضوع «{niche}» به فهرست رقبا اضافه شد.")
+            except Exception as discover_exc:
+                logger.exception("Manual competitor discovery failed")
+                await self.send_text(chat_id, f"❌ جست‌وجوی رقبا ناموفق بود: {discover_exc}")
+            await self._render_channels_menu(chat_id, "competitor", message_id)
+
         elif data == "sentence:generate_ai":
             cfg = await self.store.get_settings()
             await self.send_text(chat_id, "🤖 در حال ساخت جمله اختصاصی متناسب با کانال شما توسط هوش مصنوعی...")
@@ -4140,6 +4272,7 @@ class BaleControlBot:
             prompts = {
                 "target_channel": "📢 لطفاً یوزرنیم (`@channel`)، لینک (`ble.ir/...`) یا شناسه عددی **کانال هدف** را ارسال کنید:",
                 "my_tag": "🆔 لطفاً **آیدی کانال خودتان** (مثلاً `@mychannel`) را برای جایگزینی در پست‌ها ارسال کنید:",
+                "detected_niche": "🎯 موضوع دقیق کانال خود را ارسال کنید؛ مثلاً آموزش برنامه‌نویسی پایتون یا اخبار فناوری. این موضوع در تولید محتوا و جست‌وجوی کانال‌ها استفاده می‌شود:",
                 "custom_sentence": "📝 لطفاً **جمله اختصاصی** خود را (که هر ۱۰ پست کپی یک‌بار در انتها درج می‌شود) ارسال کنید:",
                 "add_inspiration": "💡 لطفاً یوزرنیم یا لینک کانال **الهام** (ویژگی ۱) را ارسال کنید:",
                 "add_copy_source": "📋 لطفاً یوزرنیم یا لینک کانال **مبدا کپی** (ویژگی ۲) را ارسال کنید:",
