@@ -3230,6 +3230,13 @@ class BaleControlBot:
         self._stop_event = asyncio.Event()
         self._offset = 0
         self._tasks: set[asyncio.Task] = set()
+        # Callback queries must be acknowledged before any database or business logic.
+        # Serialize their handlers so state-changing buttons cannot race each other.
+        self._autopilot_lock = asyncio.Lock()
+        self._emergency_lock = asyncio.Lock()
+        self._answered_callback_ids: set[str] = set()
+        self._processed_callback_ids: set[str] = set()
+        self._last_legacy_autopilot_toggle_at = 0.0
 
         self._input_state: Optional[str] = None
         self._auth_phone_buffer: Optional[str] = None
@@ -3323,10 +3330,19 @@ class BaleControlBot:
 
                 if not isinstance(data, dict) or not data.get("ok"):
                     description = data.get("description", resp.text) if isinstance(data, dict) else resp.text
-                    # A rejected token/permission is not a transient debug-only event.
+                    description_text = str(description)
+                    # Callback acknowledgements are best-effort UI feedback. Bale may reject
+                    # an expired callback after the handler has already started; that must not
+                    # be reported as a bot-handler failure or prevent the actual action.
+                    if method == "answerCallbackQuery" and any(
+                        marker in description_text.lower()
+                        for marker in ("query is too old", "response timeout expired", "query id is invalid")
+                    ):
+                        logger.debug("Bale callback acknowledgement expired; continuing callback handler")
+                        return None
                     logger.error(
                         "Bale Bot API rejected %s (HTTP %s): %s",
-                        method, resp.status_code, str(description)[:400],
+                        method, resp.status_code, description_text[:400],
                     )
                     return None
                 return data.get("result")
@@ -3363,10 +3379,35 @@ class BaleControlBot:
         await self.send_text(chat_id, text, reply_markup=reply_markup)
 
     async def answer_callback(self, callback_id: str, text: str = "") -> None:
-        await self._api(
-            "answerCallbackQuery",
-            {"callback_query_id": callback_id, "text": text[:190], "show_alert": False},
-        )
+        """Acknowledge a Bale callback once, early, and without blocking the handler for long."""
+        callback_id = str(callback_id or "").strip()
+        if not callback_id:
+            return
+        if callback_id in self._answered_callback_ids:
+            return
+        self._answered_callback_ids.add(callback_id)
+        if len(self._answered_callback_ids) > 2048:
+            self._answered_callback_ids.clear()
+            self._answered_callback_ids.add(callback_id)
+        # Bale's current Python ecosystem documents that legacy callback IDs beginning
+        # with '1' do not support answerCallbackQuery. Skip this unsupported call.
+        if callback_id.startswith("1"):
+            logger.info("Skipping unsupported legacy Bale callback acknowledgement (id length=%d)", len(callback_id))
+            return
+        try:
+            await asyncio.wait_for(
+                self._api(
+                    "answerCallbackQuery",
+                    {"callback_query_id": callback_id, "text": text[:190], "show_alert": False},
+                ),
+                timeout=2.5,
+            )
+        except asyncio.TimeoutError:
+            logger.debug("Timed out acknowledging Bale callback; action handler will continue")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Could not acknowledge Bale callback; action handler will continue", exc_info=True)
 
     @staticmethod
     def _kb(rows: List[List[tuple[str, str]]]) -> Dict[str, Any]:
@@ -4202,8 +4243,20 @@ class BaleControlBot:
 
     async def _safe_handle_callback(self, cb: Dict[str, Any]) -> None:
         callback_data = str(cb.get("data") or "")[:120]
+        callback_id = str(cb.get("id") or "")
         logger.info("Received Bale control callback: %s", callback_data or "<empty>")
+        # Acknowledge immediately, before store.get_settings(), authorization checks,
+        # unlock checks, or any potentially slow callback-specific operation.
+        await self.answer_callback(callback_id)
         try:
+            if callback_id and callback_id in self._processed_callback_ids:
+                logger.info("Ignoring duplicate Bale callback id for action %s", callback_data)
+                return
+            if callback_id:
+                self._processed_callback_ids.add(callback_id)
+                if len(self._processed_callback_ids) > 2048:
+                    self._processed_callback_ids.clear()
+                    self._processed_callback_ids.add(callback_id)
             await self._handle_callback(cb)
             logger.info("Finished Bale control callback: %s", callback_data or "<empty>")
         except asyncio.CancelledError:
@@ -6133,6 +6186,8 @@ async def _v2_health_cycle(suite: V2AutonomySuite) -> None:
 
 async def _v2_execute_scheduled_pipeline(scheduler: AutomationScheduler, number: int) -> str:
     """Run one scheduled feature and send its Persian result to the configured administrator."""
+    logger.info("Scheduled pipeline feature%d started", number)
+    started_at = _utc_now()
     try:
         if number == 1:
             result = await scheduler.orchestrator.run_feature_1(manual=False)
@@ -6146,7 +6201,10 @@ async def _v2_execute_scheduled_pipeline(scheduler: AutomationScheduler, number:
         logger.exception("Scheduled feature %s crashed", number)
         result = f"خطا در اجرای خودکار ویژگی {number}: {exc}"
 
-    # A lock-service failure/remote lease is not a completed pipeline run. Preserve a short
+    elapsed = max(0.0, (_utc_now() - started_at).total_seconds())
+    logger.info("Scheduled pipeline feature%d finished in %.1fs: %s", number, elapsed, str(result)[:300])
+
+    # A lock-service failure/remote lease is not a completed pipeline run.
     # retry window instead of leaving the next run postponed for the whole configured interval.
     if result.startswith((f"قفل اجرای ویژگی {number}", f"ویژگی {number} در نمونهٔ دیگری")):
         try:
@@ -6239,9 +6297,21 @@ async def _v2_scheduler_run_forever(self) -> None:
         return
 
     logger.info("V2 persistent scheduler started")
+    loop = asyncio.get_running_loop()
+    last_scheduler_status_log = 0.0
     while not self._stop_event.is_set():
         try:
             cfg = await self.store.get_settings()
+            if loop.time() - last_scheduler_status_log >= 60.0:
+                enabled_now = [n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))]
+                logger.info(
+                    "Scheduler status: autopilot=%s, userbot_connected=%s, target_configured=%s, enabled_features=%s",
+                    bool(cfg.get("autopilot_enabled", False)),
+                    bool(self.userbot.is_connected),
+                    bool(cfg.get("target_channel_id") or cfg.get("target_channel_ref")),
+                    enabled_now,
+                )
+                last_scheduler_status_log = loop.time()
             if bool(cfg.get("autopilot_enabled", False)):
                 now = _utc_now()
 
@@ -6304,6 +6374,10 @@ async def _v2_scheduler_run_forever(self) -> None:
                                     f"next_run_f{number}": next_value.isoformat()
                                 })
                                 scheduled_next.append(next_value)
+                                logger.info(
+                                    "Scheduler launching feature%d; next run reserved for %s",
+                                    number, next_value.isoformat(),
+                                )
                                 self._spawn(_v2_execute_scheduled_pipeline(self, number))
                             else:
                                 scheduled_next.append(next_run)
@@ -6516,8 +6590,16 @@ async def _v2_render_dashboard(self, chat_id: int, message_id: Optional[int] = N
         f"📊 تحلیل: {'روشن' if cfg.get('analytics_enabled', True) else 'خاموش'} | کشف خودکار: {'روشن' if cfg.get('discovery_enabled') else 'خاموش'}\n"
         f"🕒 زمان‌بندی ویژگی‌ها: {' | '.join(intervals)}"
     )
+    autopilot_button = (
+        ("⏸ خاموش‌کردن اتوپایلوت", "v2:autopilot:off")
+        if autopilot else ("🚀 روشن‌کردن اتوپایلوت", "v2:autopilot:on")
+    )
+    emergency_button = (
+        ("🟢 غیرفعال‌کردن توقف اضطراری", "v2:emergency:off")
+        if emergency else ("🛑 فعال‌کردن توقف اضطراری", "v2:emergency:on")
+    )
     kb = self._kb([
-        [("🚀 روشن/خاموش تمام‌اتوماتیک", "v2:autopilot"), ("🛑 توقف اضطراری صف", "v2:emergency")],
+        [autopilot_button, emergency_button],
         [("📝 تغییر حالت انتشار", "v2:publish_mode"), ("📨 صف و شمارش معکوس انتشار", "v2:queue")],
         [("⏩ انتشار دستی یک مورد آماده", "v2:publish_one")],
         [("📈 تحلیل ۷ روزه", "v2:analytics:7"), ("📊 امروز", "v2:analytics:1"), ("📅 ۳۰ روز", "v2:analytics:30")],
@@ -6569,56 +6651,90 @@ async def _v2_handle_callback(self, cb: Dict[str, Any]) -> None:
             + detail_text,
         )
         return
-    if data == "v2:autopilot":
-        new_value = not bool(cfg.get("autopilot_enabled", False))
-        enabled_features = [n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))]
-        target_ready = bool(cfg.get("target_channel_id") or cfg.get("target_channel_ref"))
-
-        if new_value and not enabled_features:
-            await self.send_text(
-                chat_id,
-                "⚠️ اتوپایلوت روشن نشد؛ ابتدا حداقل یکی از ویژگی‌های ۱، ۲ یا ۳ را از «مدیریت ویژگی‌ها» فعال کن."
-            )
-            await self._render_dashboard(chat_id, message_id)
-            return
-        if new_value and not target_ready:
-            await self.send_text(
-                chat_id,
-                "⚠️ اتوپایلوت روشن نشد؛ ابتدا کانال هدف را از بخش «کانال هدف و برندینگ» تنظیم کن."
-            )
-            await self._render_dashboard(chat_id, message_id)
-            return
-
-        changes: Dict[str, Any] = {"autopilot_enabled": new_value}
-        if new_value:
-            # Mark enabled features due now; the scheduler will preserve this due state
-            # until the account is connected and a target channel is available.
-            immediate_at = _iso_utc(_utc_now())
-            for number in enabled_features:
-                changes[f"next_run_f{number}"] = immediate_at
-            changes["next_run_at"] = immediate_at
-        await self.store.update_settings(**changes)
-        await self.store.add_log("INFO", "autopilot", f"حالت تمام‌اتوماتیک {'فعال' if new_value else 'متوقف'} شد")
-        if new_value:
-            if self.userbot.is_connected:
-                session_note = "حساب شخصی بله متصل است؛ اجرای اولیه در چرخهٔ بعدی زمان‌بند آغاز می‌شود."
+    if data in ("v2:autopilot", "v2:autopilot:on", "v2:autopilot:off"):
+        async with self._autopilot_lock:
+            cfg = await self.store.get_settings()
+            current_value = bool(cfg.get("autopilot_enabled", False))
+            if data == "v2:autopilot:on":
+                new_value = True
+            elif data == "v2:autopilot:off":
+                new_value = False
             else:
-                session_note = "اتوپایلوت فعال است، اما تا اتصال حساب شخصی بله هیچ پایپ‌لاینی اجرا یا منتشر نمی‌شود؛ از بخش مدیریت سشن ورود را کامل کن."
-            await self.send_text(
-                chat_id,
-                "🚀 اتوپایلوت فعال شد برای "
-                + "، ".join(f"ویژگی {n}" for n in enabled_features)
-                + ". " + session_note
-                + " انتشار فقط از صف سراسری و با رعایت توقف اضطراری و فاصلهٔ انتشار انجام می‌شود."
-            )
-        else:
-            await self.send_text(chat_id, "⏸ اتوپایلوت متوقف شد؛ صف موجود حذف نمی‌شود و انتشار خودکار متوقف می‌ماند.")
-        await self._render_dashboard(chat_id, message_id)
-    elif data == "v2:emergency":
-        new_value = not bool(cfg.get("emergency_stop"))
-        await self.store.update_settings(emergency_stop=new_value)
-        await self.store.add_log("WARNING" if new_value else "INFO", "traffic", f"توقف اضطراری {'فعال' if new_value else 'غیرفعال'} شد")
-        await self._render_dashboard(chat_id, message_id)
+                # Compatibility for old dashboard messages. Debounce rapid repeated taps
+                # while old inline keyboards are still visible; new keyboards use explicit
+                # idempotent on/off actions and cannot accidentally toggle twice.
+                now_mono = asyncio.get_running_loop().time()
+                if now_mono - self._last_legacy_autopilot_toggle_at < 2.0:
+                    await self.send_text(chat_id, "درخواست تکراری اتوپایلوت نادیده گرفته شد؛ وضعیت فعلی حفظ شد.")
+                    await self._render_dashboard(chat_id, message_id)
+                    return
+                self._last_legacy_autopilot_toggle_at = now_mono
+                new_value = not current_value
+            enabled_features = [n for n in (1, 2, 3) if bool(cfg.get(f"feature{n}_enabled"))]
+            target_ready = bool(cfg.get("target_channel_id") or cfg.get("target_channel_ref"))
+
+            if new_value and not enabled_features:
+                await self.send_text(
+                    chat_id,
+                    "⚠️ اتوپایلوت روشن نشد؛ ابتدا حداقل یکی از ویژگی‌های ۱، ۲ یا ۳ را از «مدیریت ویژگی‌ها» فعال کن."
+                )
+                await self._render_dashboard(chat_id, message_id)
+                return
+            if new_value and not target_ready:
+                await self.send_text(
+                    chat_id,
+                    "⚠️ اتوپایلوت روشن نشد؛ ابتدا کانال هدف را از بخش «کانال هدف و برندینگ» تنظیم کن."
+                )
+                await self._render_dashboard(chat_id, message_id)
+                return
+
+            if new_value == current_value:
+                await self.send_text(chat_id, "وضعیت اتوپایلوت از قبل " + ("فعال" if new_value else "متوقف") + " است.")
+                await self._render_dashboard(chat_id, message_id)
+                return
+
+            changes: Dict[str, Any] = {"autopilot_enabled": new_value}
+            if new_value:
+                # Mark enabled features due now; the scheduler will preserve this due state
+                # until the account is connected and a target channel is available.
+                immediate_at = _iso_utc(_utc_now())
+                for number in enabled_features:
+                    changes[f"next_run_f{number}"] = immediate_at
+                changes["next_run_at"] = immediate_at
+            await self.store.update_settings(**changes)
+            await self.store.add_log("INFO", "autopilot", f"حالت تمام‌اتوماتیک {'فعال' if new_value else 'متوقف'} شد")
+            if new_value:
+                if self.userbot.is_connected:
+                    session_note = "حساب شخصی بله متصل است؛ اجرای اولیه در چرخهٔ بعدی زمان‌بند آغاز می‌شود."
+                else:
+                    session_note = "اتوپایلوت فعال است، اما تا اتصال حساب شخصی بله هیچ پایپ‌لاینی اجرا یا منتشر نمی‌شود؛ از بخش مدیریت سشن ورود را کامل کن."
+                await self.send_text(
+                    chat_id,
+                    "🚀 اتوپایلوت فعال شد برای "
+                    + "، ".join(f"ویژگی {n}" for n in enabled_features)
+                    + ". " + session_note
+                    + " انتشار فقط از صف سراسری و با رعایت توقف اضطراری و فاصلهٔ انتشار انجام می‌شود."
+                )
+            else:
+                await self.send_text(chat_id, "⏸ اتوپایلوت متوقف شد؛ صف موجود حذف نمی‌شود و انتشار خودکار متوقف می‌ماند.")
+            await self._render_dashboard(chat_id, message_id)
+    elif data in ("v2:emergency", "v2:emergency:on", "v2:emergency:off"):
+        async with self._emergency_lock:
+            cfg = await self.store.get_settings()
+            current_value = bool(cfg.get("emergency_stop"))
+            if data == "v2:emergency:on":
+                new_value = True
+            elif data == "v2:emergency:off":
+                new_value = False
+            else:
+                new_value = not current_value
+            if new_value == current_value:
+                await self.send_text(chat_id, "وضعیت توقف اضطراری از قبل " + ("فعال" if new_value else "غیرفعال") + " است.")
+                await self._render_dashboard(chat_id, message_id)
+                return
+            await self.store.update_settings(emergency_stop=new_value)
+            await self.store.add_log("WARNING" if new_value else "INFO", "traffic", f"توقف اضطراری {'فعال' if new_value else 'غیرفعال'} شد")
+            await self._render_dashboard(chat_id, message_id)
     elif data == "v2:publish_mode":
         mode = "approval" if cfg.get("publish_mode") != "approval" else "auto"
         await self.store.update_settings(publish_mode=mode)
