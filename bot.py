@@ -1218,13 +1218,21 @@ class SupabaseStore:
             "message_date": message_date,
             "content_hash": content_hash,
         }
-        await self._request(
-            "POST",
-            "/bale_bot_processed_posts",
-            params={"on_conflict": "pipeline,source_channel_id,message_id"},
-            json_body=payload,
-            extra_headers={"Prefer": "resolution=ignore-duplicates"},
-        )
+        try:
+            await self._request(
+                "POST",
+                "/bale_bot_processed_posts",
+                params={"on_conflict": "pipeline,source_channel_id,message_id"},
+                json_body=payload,
+                extra_headers={"Prefer": "resolution=ignore-duplicates"},
+            )
+        except SupabaseError as exc:
+            if pipeline == REALTIME_WATCH_FEATURE and ("23514" in str(exc) or "check constraint" in str(exc).lower()):
+                raise SupabaseError(
+                    "قید pipeline در جدول bale_bot_processed_posts مقدار realtime_watch را نمی‌پذیرد؛ "
+                    "لطفاً محدودیت CHECK ستون pipeline را یک‌بار در Supabase به‌روز کنید."
+                ) from exc
+            raise
 
     async def enqueue_publish_item(
         self,
@@ -3125,6 +3133,9 @@ class PipelineOrchestrator:
         self._watch_cache_expires_at: float = 0.0
         self._watch_known_ids: Dict[int, set[int]] = {}
         self._watch_baselined: set[int] = set()
+        self._watch_recent_hashes: Dict[int, List[str]] = {}
+        self._watch_fail_counts: Dict[Tuple[int, int], int] = {}
+        self._watch_db_constraint_warned: bool = False
         self._watch_sent_total: int = 0
         self._watch_last_sent_at: Optional[str] = None
         self._watch_last_error: str = ""
@@ -3801,27 +3812,89 @@ class PipelineOrchestrator:
             logger.debug("Could not refresh realtime_watch channels: %s", exc)
             return list(self._watch_cache_all_channels), self._compute_watch_enabled(self._watch_cache_all_channels)
 
+    async def _persist_watch_processed(
+        self,
+        channel_id: int,
+        message_id: int,
+        message_date: Optional[int],
+        content_hash: str,
+    ) -> None:
+        """Persist processed watch ID without ever crashing the dedup loop or spamming logs."""
+        try:
+            await self.store.mark_post_processed(
+                REALTIME_WATCH_FEATURE,
+                channel_id,
+                message_id,
+                message_date,
+                content_hash,
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "23514" in msg or "CHECK" in msg or "check constraint" in msg.lower():
+                if not self._watch_db_constraint_warned:
+                    self._watch_db_constraint_warned = True
+                    logger.error(
+                        "bale_bot_processed_posts CHECK constraint rejected 'realtime_watch'; "
+                        "deduping in memory until constraint is updated."
+                    )
+                    try:
+                        await self.store.add_log(
+                            "ERROR",
+                            REALTIME_WATCH_FEATURE,
+                            "محدودیت CHECK جدول bale_bot_processed_posts مقدار realtime_watch را نمی‌پذیرد؛ "
+                            "تا زمان اصلاح آن در Supabase، جلوگیری از تکرار فقط در حافظه موقت انجام می‌شود.",
+                            msg[:400],
+                        )
+                    except Exception:
+                        pass
+            else:
+                logger.warning(
+                    "Could not persist realtime_watch processed post (%s, %s): %s",
+                    channel_id,
+                    message_id,
+                    msg,
+                )
+
+    def _record_watch_known_id(self, channel_id: int, message_id: int) -> None:
+        known = self._watch_known_ids.setdefault(channel_id, set())
+        known.add(message_id)
+        if len(known) > 1000:
+            self._watch_known_ids[channel_id] = set(sorted(known)[-500:])
+
+    def _has_recent_watch_hash(self, channel_id: int, content_hash: str) -> bool:
+        return content_hash in self._watch_recent_hashes.get(channel_id, [])
+
+    def _remember_watch_hash(self, channel_id: int, content_hash: str) -> None:
+        bucket = self._watch_recent_hashes.setdefault(channel_id, [])
+        bucket.append(content_hash)
+        if len(bucket) > 100:
+            self._watch_recent_hashes[channel_id] = bucket[-100:]
+
     async def baseline_watch_channel(self, channel_id: int) -> int:
         """Mark existing messages of a newly added watch channel as seen so old backlog is never spammed."""
         cid = int(channel_id)
         msgs = await self.userbot.read_channel_messages(cid, limit=REALTIME_WATCH_READ_LIMIT)
-        known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+        try:
+            known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+        except Exception:
+            known = set()
+        known = set(known) | self._watch_known_ids.get(cid, set())
+        self._watch_known_ids[cid] = known
+        self._watch_baselined.add(cid)
         newly_marked = 0
         for m in msgs:
             if m.message_id in known:
                 continue
+            # Add to memory BEFORE persisting so DB failures can never cause old posts to resend.
+            known.add(m.message_id)
             raw_text = self._extract_message_text(m)
-            await self.store.mark_post_processed(
-                REALTIME_WATCH_FEATURE,
+            await self._persist_watch_processed(
                 cid,
                 m.message_id,
                 m.date,
                 compute_content_hash(raw_text) if raw_text else f"media:{m.message_id}",
             )
-            known.add(m.message_id)
             newly_marked += 1
-        self._watch_known_ids[cid] = known
-        self._watch_baselined.add(cid)
         return newly_marked
 
     async def poll_realtime_watch_once(self) -> int:
@@ -3884,22 +3957,27 @@ class PipelineOrchestrator:
                         continue
 
                     # On first observation after boot/add, load processed IDs from Supabase;
-                    # if this channel has never been baselined yet, record current history without spamming.
+                    # if this channel has never been baselined yet, record current history in memory
+                    # FIRST (then best-effort persist) so DB errors can NEVER trigger repeated spam.
                     if cid not in self._watch_known_ids:
-                        known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+                        try:
+                            known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+                        except Exception as load_exc:
+                            logger.warning("Could not load realtime_watch processed IDs for %s: %s", cid, load_exc)
+                            known = set()
                         self._watch_known_ids[cid] = known
+                        self._watch_baselined.add(cid)
                         if not known:
                             for m in msgs:
+                                # Always record in memory first!
+                                known.add(m.message_id)
                                 raw_t = self._extract_message_text(m)
-                                await self.store.mark_post_processed(
-                                    REALTIME_WATCH_FEATURE,
+                                await self._persist_watch_processed(
                                     cid,
                                     m.message_id,
                                     m.date,
                                     compute_content_hash(raw_t) if raw_t else f"media:{m.message_id}",
                                 )
-                                known.add(m.message_id)
-                            self._watch_baselined.add(cid)
                             logger.info(
                                 "Realtime watch baselined %d existing message(s) for channel %s (%s).",
                                 len(known),
@@ -3907,7 +3985,6 @@ class PipelineOrchestrator:
                                 cid,
                             )
                             continue
-                        self._watch_baselined.add(cid)
 
                     known_ids = self._watch_known_ids[cid]
                     new_msgs = [m for m in msgs if m.message_id not in known_ids]
@@ -3920,61 +3997,102 @@ class PipelineOrchestrator:
                     live_my_tag = normalize_channel_tag(fresh_cfg.get("my_channel_tag") or my_tag)
 
                     for m in new_msgs:
+                        if m.message_id in self._watch_known_ids.get(cid, set()):
+                            continue
                         raw_text = self._extract_message_text(m)
                         has_media = getattr(m, "document", None) is not None
-                        cleaned_text = strip_all_ids_and_links_and_rebrand(
+
+                        # Strip all IDs/links WITHOUT appending live_my_tag yet, so we can tell
+                        # whether the message actually contains real content or is empty/links-only!
+                        cleaned_body = strip_all_ids_and_links_and_rebrand(
                             raw_text,
-                            live_my_tag,
+                            "",
                             extra_source_usernames=source_unames,
                         )
-                        if not has_media and not cleaned_text.strip():
-                            # Nothing left to post after removing links/IDs and no channel tag configured.
-                            await self.store.mark_post_processed(
-                                REALTIME_WATCH_FEATURE, cid, m.message_id, m.date, "empty_after_strip"
+                        has_real_text = bool(
+                            cleaned_body.strip()
+                            and re.search(r"[A-Za-z0-9\u0600-\u06FF]", cleaned_body)
+                        )
+                        if not has_media and not has_real_text:
+                            # Empty, service message, unsupported non-document message, or links/IDs only.
+                            # NEVER send bare @my_channel_tag!
+                            self._record_watch_known_id(cid, m.message_id)
+                            await self._persist_watch_processed(
+                                cid, m.message_id, m.date, "empty_or_links_only"
                             )
-                            known_ids.add(m.message_id)
                             continue
 
+                        if has_real_text:
+                            cleaned_text = f"{cleaned_body}\n\n{live_my_tag}" if live_my_tag else cleaned_body
+                        else:
+                            # Media post with no remaining caption text -> caption is just live_my_tag.
+                            cleaned_text = live_my_tag
+
+                        # Guard against duplicate reposts of the exact same substantial text from this channel.
+                        body_hash = compute_content_hash(cleaned_body) if (has_real_text and len(cleaned_body) >= 25) else ""
+                        if not has_media and body_hash and self._has_recent_watch_hash(cid, body_hash):
+                            self._record_watch_known_id(cid, m.message_id)
+                            await self._persist_watch_processed(cid, m.message_id, m.date, body_hash)
+                            continue
+
+                        msg_key = (cid, m.message_id)
                         try:
                             async with self._lock_publish:
                                 if has_media:
                                     await self.userbot.repost_media_message(m, int(target_id), cleaned_text)
                                 else:
                                     await self.userbot.send_text_post(int(target_id), cleaned_text)
-
-                            await self.store.mark_post_processed(
-                                REALTIME_WATCH_FEATURE,
-                                cid,
+                        except Exception as post_exc:
+                            fails = self._watch_fail_counts.get(msg_key, 0) + 1
+                            self._watch_fail_counts[msg_key] = fails
+                            self._watch_last_error = str(post_exc)[:300]
+                            logger.exception(
+                                "Realtime watch failed to send message %s from %s (attempt %d/3)",
                                 m.message_id,
-                                m.date,
-                                compute_content_hash(cleaned_text or f"media:{m.message_id}"),
+                                channel_ref,
+                                fails,
                             )
-                            known_ids.add(m.message_id)
-                            if len(known_ids) > 1000:
-                                self._watch_known_ids[cid] = set(sorted(known_ids)[-500:])
-                                known_ids = self._watch_known_ids[cid]
-                            sent_this_tick += 1
-                            self._watch_sent_total += 1
-                            self._watch_last_sent_at = datetime.now(timezone.utc).isoformat()
-                            self._watch_last_error = ""
+                            try:
+                                await self.store.add_log(
+                                    "ERROR",
+                                    REALTIME_WATCH_FEATURE,
+                                    f"خطا در ارسال لحظه‌ای پیام {m.message_id} از {channel_ref} (تلاش {fails}/3)",
+                                    str(post_exc),
+                                )
+                            except Exception:
+                                pass
+                            if fails >= 3:
+                                # Stop retrying a permanently failing message so it can never loop forever.
+                                self._record_watch_known_id(cid, m.message_id)
+                                self._watch_fail_counts.pop(msg_key, None)
+                                await self._persist_watch_processed(cid, m.message_id, m.date, "send_failed_max_retries")
+                            continue
+
+                        # Message WAS SENT -> record in memory IMMEDIATELY before any DB call
+                        # so a DB error can NEVER cause it to be resent!
+                        self._watch_fail_counts.pop(msg_key, None)
+                        self._record_watch_known_id(cid, m.message_id)
+                        if not has_media and body_hash:
+                            self._remember_watch_hash(cid, body_hash)
+                        sent_this_tick += 1
+                        self._watch_sent_total += 1
+                        self._watch_last_sent_at = datetime.now(timezone.utc).isoformat()
+                        self._watch_last_error = ""
+
+                        await self._persist_watch_processed(
+                            cid,
+                            m.message_id,
+                            m.date,
+                            body_hash or compute_content_hash(cleaned_text or f"media:{m.message_id}"),
+                        )
+                        try:
                             await self.store.add_log(
                                 "INFO",
                                 REALTIME_WATCH_FEATURE,
                                 f"ارسال لحظه‌ای پیام {m.message_id} از {ch.get('channel_title') or channel_ref} انجام شد.",
                             )
-                        except Exception as post_exc:
-                            self._watch_last_error = str(post_exc)[:300]
-                            await self.store.add_log(
-                                "ERROR",
-                                REALTIME_WATCH_FEATURE,
-                                f"خطا در ارسال لحظه‌ای پیام {m.message_id} از {channel_ref}",
-                                str(post_exc),
-                            )
-                            logger.exception(
-                                "Realtime watch failed to send message %s from %s",
-                                m.message_id,
-                                channel_ref,
-                            )
+                        except Exception:
+                            pass
                 except Exception as ch_exc:
                     self._watch_last_error = str(ch_exc)[:300]
                     logger.debug("Realtime watch error on channel %s: %s", channel_ref, ch_exc)
