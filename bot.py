@@ -3410,198 +3410,203 @@ class PipelineOrchestrator:
                 published_count = 0
                 sentence_applied_count = 0
                 inspected_count = 0
+                total_channels_checked = 0
                 loop = asyncio.get_running_loop()
 
-                # Process every configured active source channel, in registration order.
-                # The reader returns chronological order; slicing protects against APIs
-                # that return more rows than requested while keeping only the newest 10.
-                for ch in channels:
-                    channel_ref = str(ch.get("channel_ref") or "شناسه نامشخص")
-                    try:
-                        cid = ch.get("channel_id")
-                        if not cid:
-                            resolved = await self.userbot.resolve_channel(channel_ref, auto_join=True)
-                            cid = resolved.channel_id
-                            await self.store.add_channel(
-                                "copy_source",
-                                channel_ref,
-                                channel_id=cid,
-                                channel_username=resolved.username,
-                                channel_title=resolved.title,
-                            )
-                        cid = int(cid)
-                        processed_ids = await self.store.get_processed_message_ids("feature2", cid)
-                        msgs = await self.userbot.read_channel_messages(
-                            cid,
-                            limit=COPY_POSTS_PER_CHANNEL,
-                        )
-                        msgs = msgs[-COPY_POSTS_PER_CHANNEL:]
-                        inspected_count += len(msgs)
-                        source_unames = [ch.get("channel_username") or "", channel_ref]
-                    except Exception as ch_exc:
-                        await self.store.add_log(
-                            "ERROR",
-                            "feature2",
-                            f"خطا در آماده‌سازی کانال کپی {channel_ref}",
-                            str(ch_exc),
-                        )
-                        continue
-
-                    # A failure on one post must not prevent the remaining recent posts
-                    # from this channel, nor any subsequent source channel, from running.
-                    for m in msgs:
-                        if m.message_id in processed_ids:
-                            continue
-
-                        raw_text = self._extract_message_text(m)
-                        has_media = getattr(m, "document", None) is not None
-                        if not raw_text and not has_media:
-                            try:
-                                await self.store.mark_post_processed("feature2", cid, m.message_id, m.date)
-                                processed_ids.add(m.message_id)
-                            except Exception as mark_exc:
-                                await self.store.add_log(
-                                    "WARNING",
-                                    "feature2",
-                                    f"ثبت پیام خالی به‌عنوان پردازش‌شده ناموفق بود: {channel_ref}/{m.message_id}",
-                                    str(mark_exc),
-                                )
-                            continue
-
+                async def _process_channels(target_channels: List[Dict[str, Any]]) -> None:
+                    nonlocal published_count, sentence_applied_count, inspected_count, total_channels_checked
+                    # Process every channel in registration order, keeping only the newest COPY_POSTS_PER_CHANNEL.
+                    for ch in target_channels:
+                        total_channels_checked += 1
+                        channel_ref = str(ch.get("channel_ref") or "شناسه نامشخص")
                         try:
-                            # Read fresh branding settings so mid-run changes in the bot take effect immediately.
-                            cfg_live = await self.store.get_settings()
-                            my_tag = normalize_channel_tag(cfg_live.get("my_channel_tag") or "")
-                            custom_sentence = str(cfg_live.get("custom_sentence") or "").strip()
-                            live_title = str(cfg_live.get("target_channel_title") or "").strip()
-                            live_niche = str(cfg_live.get("detected_niche") or "").strip()
-
-                            sanitized = sanitize_and_rebrand_text(
-                                raw_text,
-                                my_channel_tag=my_tag,
-                                extra_source_usernames=source_unames,
-                            )
-
-                            # Determine the next global copy number with only the counter read under lock.
-                            async with self.store.counter_lock:
-                                next_counter = await self.store.get_copy_counter() + 1
-
-                            active_sentence = custom_sentence
-                            if next_counter % 10 == 0 and not active_sentence:
-                                try:
-                                    generated_sentence = await self.ai.generate_custom_sentence(
-                                        channel_title=live_title,
-                                        channel_tag=my_tag,
-                                        detected_niche=live_niche,
-                                        post_context=sanitized,
-                                    )
-                                    if generated_sentence:
-                                        active_sentence = generated_sentence
-                                        await self.store.update_settings(custom_sentence=generated_sentence)
-                                        await self.store.add_log(
-                                            "INFO",
-                                            "feature2",
-                                            "جمله اختصاصی توسط هوش مصنوعی ساخته و ذخیره شد.",
-                                            generated_sentence,
-                                        )
-                                except Exception as ai_exc:
-                                    # Do not block copying because an optional AI phrase failed.
-                                    logger.warning("AI custom sentence generation failed: %s", ai_exc)
-                                    await self.store.add_log(
-                                        "WARNING",
-                                        "feature2",
-                                        "ساخت جمله اختصاصی با هوش مصنوعی ناموفق بود؛ کپی بدون جمله ادامه می‌یابد.",
-                                        str(ai_exc),
-                                    )
-                                    active_sentence = custom_sentence
-
-                            final_text, applied = apply_one_in_ten_sentence(
-                                sanitized,
-                                post_number=next_counter,
-                                custom_sentence=active_sentence,
-                            )
-
-                            media_caption = ""
-                            if has_media:
-                                # Keep captions that carry the meaning/punchline of a meme or media post,
-                                # while letting AI remove unrelated ads and source-channel promotion.
-                                preserved_caption = ""
-                                if raw_text.strip():
-                                    try:
-                                        preserved_caption = await self.ai.adapt_media_caption(
-                                            source_caption=raw_text,
-                                            channel_title=live_title,
-                                            detected_niche=live_niche,
-                                            channel_tag=my_tag,
-                                        )
-                                    except Exception as caption_exc:
-                                        # Fail safely: do not erase a potentially essential joke/context
-                                        # merely because the AI caption reviewer is unavailable.
-                                        logger.warning("Media caption adaptation failed; preserving sanitized caption: %s", caption_exc)
-                                        preserved_caption = sanitize_and_rebrand_text(
-                                            raw_text, my_channel_tag="", extra_source_usernames=source_unames
-                                        )
-                                brand_parts = []
-                                if preserved_caption:
-                                    brand_parts.append(preserved_caption)
-                                # The custom branding sentence follows the existing 1-in-10 rule.
-                                if applied and active_sentence:
-                                    brand_parts.append(str(active_sentence).strip())
-                                if my_tag and not contains_channel_tag(" ".join(brand_parts), my_tag):
-                                    brand_parts.append(my_tag)
-                                media_caption = "\n\n".join(part for part in brand_parts if part)
-
-                            # Enforce at least 10 seconds between successful post sends,
-                            # including across channel boundaries and back-to-back manual runs.
-                            if self._last_f2_publish_at is not None:
-                                elapsed = loop.time() - self._last_f2_publish_at
-                                wait_seconds = COPY_POST_INTERVAL_SECONDS - elapsed
-                                if wait_seconds > 0:
-                                    logger.info("Feature 2 fixed publish spacing: %.1fs", wait_seconds)
-                                    await asyncio.sleep(wait_seconds)
-
-                            # Serialize the actual send against publish-queue items so posts never interleave.
-                            async with self._lock_publish:
-                                if has_media:
-                                    await self.userbot.repost_media_message(m, target_id, media_caption)
-                                else:
-                                    await self.userbot.send_text_post(target_id, final_text)
-                                self._last_f2_publish_at = loop.time()
-
-                            async with self.store.counter_lock:
-                                await self.store.update_settings(copy_counter=next_counter)
-
-                            published_text_for_hash = media_caption if has_media else final_text
-                            await self.store.mark_post_processed(
-                                "feature2",
+                            cid = ch.get("channel_id")
+                            if not cid:
+                                resolved = await self.userbot.resolve_channel(channel_ref, auto_join=True)
+                                cid = resolved.channel_id
+                                await self.store.add_channel(
+                                    "copy_source",
+                                    channel_ref,
+                                    channel_id=cid,
+                                    channel_username=resolved.username,
+                                    channel_title=resolved.title,
+                                )
+                            cid = int(cid)
+                            processed_ids = await self.store.get_processed_message_ids("feature2", cid)
+                            msgs = await self.userbot.read_channel_messages(
                                 cid,
-                                m.message_id,
-                                m.date,
-                                compute_content_hash(published_text_for_hash),
+                                limit=COPY_POSTS_PER_CHANNEL,
                             )
-                            processed_ids.add(m.message_id)
-                            published_count += 1
-                            if applied:
-                                sentence_applied_count += 1
-
-                        except Exception as post_exc:
+                            msgs = msgs[-COPY_POSTS_PER_CHANNEL:]
+                            inspected_count += len(msgs)
+                            source_unames = [ch.get("channel_username") or "", channel_ref]
+                        except Exception as ch_exc:
                             await self.store.add_log(
                                 "ERROR",
                                 "feature2",
-                                f"خطا در انتشار پیام {m.message_id} از کانال {channel_ref}",
-                                str(post_exc),
-                            )
-                            logger.exception(
-                                "Feature 2 failed to publish message %s from %s",
-                                m.message_id,
-                                channel_ref,
+                                f"خطا در آماده‌سازی کانال کپی {channel_ref}",
+                                str(ch_exc),
                             )
                             continue
 
+                        # A failure on one post must not prevent the remaining recent posts
+                        # from this channel, nor any subsequent source channel, from running.
+                        for m in msgs:
+                            if m.message_id in processed_ids:
+                                continue
+
+                            raw_text = self._extract_message_text(m)
+                            has_media = getattr(m, "document", None) is not None
+                            if not raw_text and not has_media:
+                                try:
+                                    await self.store.mark_post_processed("feature2", cid, m.message_id, m.date)
+                                    processed_ids.add(m.message_id)
+                                except Exception as mark_exc:
+                                    await self.store.add_log(
+                                        "WARNING",
+                                        "feature2",
+                                        f"ثبت پیام خالی به‌عنوان پردازش‌شده ناموفق بود: {channel_ref}/{m.message_id}",
+                                        str(mark_exc),
+                                    )
+                                continue
+
+                            try:
+                                # Read fresh branding settings so mid-run changes in the bot take effect immediately.
+                                cfg_live = await self.store.get_settings()
+                                my_tag = normalize_channel_tag(cfg_live.get("my_channel_tag") or "")
+                                custom_sentence = str(cfg_live.get("custom_sentence") or "").strip()
+                                live_title = str(cfg_live.get("target_channel_title") or "").strip()
+                                live_niche = str(cfg_live.get("detected_niche") or "").strip()
+
+                                sanitized = sanitize_and_rebrand_text(
+                                    raw_text,
+                                    my_channel_tag=my_tag,
+                                    extra_source_usernames=source_unames,
+                                )
+
+                                # Determine the next global copy number with only the counter read under lock.
+                                async with self.store.counter_lock:
+                                    next_counter = await self.store.get_copy_counter() + 1
+
+                                active_sentence = custom_sentence
+                                if next_counter % 10 == 0 and not active_sentence:
+                                    try:
+                                        generated_sentence = await self.ai.generate_custom_sentence(
+                                            channel_title=live_title,
+                                            channel_tag=my_tag,
+                                            detected_niche=live_niche,
+                                            post_context=sanitized,
+                                        )
+                                        if generated_sentence:
+                                            active_sentence = generated_sentence
+                                            await self.store.update_settings(custom_sentence=generated_sentence)
+                                            await self.store.add_log(
+                                                "INFO",
+                                                "feature2",
+                                                "جمله اختصاصی توسط هوش مصنوعی ساخته و ذخیره شد.",
+                                                generated_sentence,
+                                            )
+                                    except Exception as ai_exc:
+                                        # Do not block copying because an optional AI phrase failed.
+                                        logger.warning("AI custom sentence generation failed: %s", ai_exc)
+                                        await self.store.add_log(
+                                            "WARNING",
+                                            "feature2",
+                                            "ساخت جمله اختصاصی با هوش مصنوعی ناموفق بود؛ کپی بدون جمله ادامه می‌یابد.",
+                                            str(ai_exc),
+                                        )
+                                        active_sentence = custom_sentence
+
+                                final_text, applied = apply_one_in_ten_sentence(
+                                    sanitized,
+                                    post_number=next_counter,
+                                    custom_sentence=active_sentence,
+                                )
+
+                                media_caption = ""
+                                if has_media:
+                                    # Keep captions that carry the meaning/punchline of a meme or media post,
+                                    # while letting AI remove unrelated ads and source-channel promotion.
+                                    preserved_caption = ""
+                                    if raw_text.strip():
+                                        try:
+                                            preserved_caption = await self.ai.adapt_media_caption(
+                                                source_caption=raw_text,
+                                                channel_title=live_title,
+                                                detected_niche=live_niche,
+                                                channel_tag=my_tag,
+                                            )
+                                        except Exception as caption_exc:
+                                            # Fail safely: do not erase a potentially essential joke/context
+                                            # merely because the AI caption reviewer is unavailable.
+                                            logger.warning("Media caption adaptation failed; preserving sanitized caption: %s", caption_exc)
+                                            preserved_caption = sanitize_and_rebrand_text(
+                                                raw_text, my_channel_tag="", extra_source_usernames=source_unames
+                                            )
+                                    brand_parts = []
+                                    if preserved_caption:
+                                        brand_parts.append(preserved_caption)
+                                    # The custom branding sentence follows the existing 1-in-10 rule.
+                                    if applied and active_sentence:
+                                        brand_parts.append(str(active_sentence).strip())
+                                    if my_tag and not contains_channel_tag(" ".join(brand_parts), my_tag):
+                                        brand_parts.append(my_tag)
+                                    media_caption = "\n\n".join(part for part in brand_parts if part)
+
+                                # Enforce at least 10 seconds between successful post sends,
+                                # including across channel boundaries and back-to-back manual runs.
+                                if self._last_f2_publish_at is not None:
+                                    elapsed = loop.time() - self._last_f2_publish_at
+                                    wait_seconds = COPY_POST_INTERVAL_SECONDS - elapsed
+                                    if wait_seconds > 0:
+                                        logger.info("Feature 2 fixed publish spacing: %.1fs", wait_seconds)
+                                        await asyncio.sleep(wait_seconds)
+
+                                # Serialize the actual send against publish-queue items so posts never interleave.
+                                async with self._lock_publish:
+                                    if has_media:
+                                        await self.userbot.repost_media_message(m, target_id, media_caption)
+                                    else:
+                                        await self.userbot.send_text_post(target_id, final_text)
+                                    self._last_f2_publish_at = loop.time()
+
+                                async with self.store.counter_lock:
+                                    await self.store.update_settings(copy_counter=next_counter)
+
+                                published_text_for_hash = media_caption if has_media else final_text
+                                await self.store.mark_post_processed(
+                                    "feature2",
+                                    cid,
+                                    m.message_id,
+                                    m.date,
+                                    compute_content_hash(published_text_for_hash),
+                                )
+                                processed_ids.add(m.message_id)
+                                published_count += 1
+                                if applied:
+                                    sentence_applied_count += 1
+
+                            except Exception as post_exc:
+                                await self.store.add_log(
+                                    "ERROR",
+                                    "feature2",
+                                    f"خطا در انتشار پیام {m.message_id} از کانال {channel_ref}",
+                                    str(post_exc),
+                                )
+                                logger.exception(
+                                    "Feature 2 failed to publish message %s from %s",
+                                    m.message_id,
+                                    channel_ref,
+                                )
+                                continue
+
+                await _process_channels(channels)
+
                 discovered_copy_channels = 0
-                if not channels:
-                    # Auto-discover copy sources only when the configured list is actually empty,
-                    # preventing unbounded channel auto-joining whenever existing sources are quiet.
+                added_channels: List[Dict[str, Any]] = []
+                if published_count == 0:
+                    # When no content was found/published (either list empty or existing channels had no new posts),
+                    # discover up to COPY_DISCOVERY_MAX_CHANNELS new unique channels and immediately run Feature 2 on them.
                     try:
                         niche = str(cfg.get("detected_niche") or cfg.get("target_channel_title") or "عمومی").strip()
                         keywords = [niche]
@@ -3610,8 +3615,9 @@ class PipelineOrchestrator:
                             keywords=keywords,
                             exclude_username=normalize_channel_tag(cfg.get("my_channel_tag") or ""),
                         )
-                        known_refs: set[str] = set()
-                        known_ids: set[int] = set()
+                        existing_all = await self.store.list_channels("copy_source", active_only=False)
+                        known_refs = {str(x.get("channel_ref") or "").lower() for x in (existing_all or channels)}
+                        known_ids = {int(x["channel_id"]) for x in (existing_all or channels) if x.get("channel_id") is not None}
                         for candidate in candidates[:COPY_DISCOVERY_MAX_CHANNELS * 2]:
                             if discovered_copy_channels >= COPY_DISCOVERY_MAX_CHANNELS:
                                 break
@@ -3622,7 +3628,7 @@ class PipelineOrchestrator:
                                 normalized_ref = (f"@{resolved.username}" if resolved.username else str(resolved.channel_id)).lower()
                                 if normalized_ref in known_refs or int(resolved.channel_id) in known_ids:
                                     continue
-                                await self.store.add_channel(
+                                saved_ch = await self.store.add_channel(
                                     "copy_source",
                                     normalized_ref,
                                     channel_id=resolved.channel_id,
@@ -3633,14 +3639,25 @@ class PipelineOrchestrator:
                                 known_refs.add(normalized_ref)
                                 known_ids.add(int(resolved.channel_id))
                                 discovered_copy_channels += 1
+                                added_channels.append(
+                                    saved_ch
+                                    if isinstance(saved_ch, dict) and saved_ch.get("channel_ref")
+                                    else {
+                                        "channel_ref": normalized_ref,
+                                        "channel_id": resolved.channel_id,
+                                        "channel_username": resolved.username,
+                                        "channel_title": resolved.title,
+                                    }
+                                )
                             except Exception as candidate_exc:
                                 logger.debug("Skipping AI copy-source candidate %s: %s", candidate, candidate_exc)
                         if discovered_copy_channels:
                             await self.store.add_log(
                                 "INFO", "feature2",
-                                f"هوش مصنوعی {discovered_copy_channels} کانال مرتبط جدید برای فهرست کپی پیدا و اضافه کرد.",
+                                f"هوش مصنوعی {discovered_copy_channels} کانال مرتبط جدید برای فهرست کپی پیدا و اضافه کرد؛ ویژگی ۲ بلافاصله روی آن‌ها اجرا می‌شود.",
                                 niche,
                             )
+                            await _process_channels(added_channels)
                     except Exception as discovery_exc:
                         logger.warning("AI copy-source discovery failed: %s", discovery_exc)
                         await self.store.add_log(
@@ -3649,11 +3666,16 @@ class PipelineOrchestrator:
                             str(discovery_exc),
                         )
 
+                rerun_note = (
+                    f" (ویژگی ۲ بلافاصله روی {len(added_channels)} کانال جدید نیز اجرا شد)"
+                    if added_channels
+                    else ""
+                )
                 status = (
-                    f"بررسی {inspected_count} پیام از {len(channels)} کانال (حداکثر {COPY_POSTS_PER_CHANNEL} پیام آخر هر کانال) انجام شد؛ "
+                    f"بررسی {inspected_count} پیام از {total_channels_checked} کانال (حداکثر {COPY_POSTS_PER_CHANNEL} پیام آخر هر کانال) انجام شد؛ "
                     f"{published_count} پست با حداقل فاصله ثابت {int(COPY_POST_INTERVAL_SECONDS)} ثانیه منتشر شد. "
                     f"جمله اختصاصی در {sentence_applied_count} پست درج شد. "
-                    f"کانال مرتبط جدید اضافه‌شده: {discovered_copy_channels}."
+                    f"کانال مرتبط جدید اضافه‌شده: {discovered_copy_channels}{rerun_note}."
                 )
                 await self.store.update_settings(last_run_f2=now_iso, last_status_f2=status)
                 await self.store.add_log("INFO", "feature2", status)
