@@ -39,6 +39,9 @@ from dotenv import load_dotenv
 from PIL import Image
 
 logger = logging.getLogger("bale_automation")
+# Supabase schema requirement for manual/automatic channel niche mode:
+# public.bale_bot_settings.detected_niche_manual BOOLEAN NOT NULL DEFAULT FALSE
+# For an existing database, run bale_bot_settings_niche_migration.sql once.
 T = TypeVar("T")
 
 # One automatic cycle runs the enabled pipelines in order: 1 -> 2 -> 3.
