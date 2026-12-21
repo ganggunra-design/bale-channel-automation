@@ -56,6 +56,11 @@ MAX_SNIPPETS_PER_AI_BATCH = 24
 COPY_DISCOVERY_MAX_CHANNELS = 5
 # Maximum failed attempts allowed on a single web OTP/2FA token.
 MAX_WEB_OTP_ATTEMPTS = 5
+# Realtime watch ("always on alert") channel list constants.
+REALTIME_WATCH_FEATURE = "realtime_watch"
+REALTIME_WATCH_POLL_SECONDS = 5.0
+REALTIME_WATCH_READ_LIMIT = 15
+REALTIME_WATCH_CACHE_SECONDS = 30.0
 
 
 _BALECLIENT_SCHEMA_SCANNED_MODULES: set[str] = set()
@@ -348,6 +353,182 @@ def sanitize_and_rebrand_text(
         return my_tag
 
     return joined
+
+
+_WATCH_HTML_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*href\s*=\s*['\"]?[^'\">\s]+['\"]?[^>]*>(.*?)</a>",
+    re.IGNORECASE | re.DOTALL,
+)
+_WATCH_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
+_WATCH_SCHEME_URL_RE = re.compile(
+    r"(?:https?|ftp|tg|bale|eitaa|rubika|mailto)://[^\s<>\"'()\[\]{}]+",
+    re.IGNORECASE,
+)
+_WATCH_WWW_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9@._%+-])www\.[^\s<>\"'()\[\]{}]+",
+    re.IGNORECASE,
+)
+_WATCH_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b",
+    re.IGNORECASE,
+)
+_WATCH_SOCIAL_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])"
+    r"(?:t\.me|telegram\.me|telegram\.dog|ble\.ir|bale\.ai|web\.bale\.ai|"
+    r"eitaa\.com|rubika\.ir|splus\.ir|soroush\.im|igap\.net|gap\.im|"
+    r"instagram\.com|instagr\.am|wa\.me|api\.whatsapp\.com|chat\.whatsapp\.com|"
+    r"youtu\.be|youtube\.com|x\.com|twitter\.com|aparat\.com|virgool\.io|"
+    r"bit\.ly|yun\.ir|zil\.ink|b2n\.ir|is\.gd|tinyurl\.com|goo\.gl|cutt\.ly|t\.co|rb\.gy)"
+    r"(?:/[^\s<>\"'()\[\]{}]*)?",
+    re.IGNORECASE,
+)
+_WATCH_BARE_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9@._%+-])"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?:ir|com|net|org|io|me|co|ai|app|dev|info|biz|tv|cc|ly|link|xyz|site|online|"
+    r"shop|store|news|tech|edu|gov|ac|uk|de|ru|us|in|fr|ca|au|jp|cn|tr|ae|pro|top|"
+    r"club|live|media|blog|press|cloud|space|fun|wiki|agency|digital|studio|network)"
+    r"(?:\.[A-Za-z]{2,6})?"
+    r"(?::\d{2,5})?"
+    r"(?:/[^\s<>\"'()\[\]{}]*)?"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# Match @usernames even when immediately preceded by Persian text or punctuation.
+_WATCH_ANY_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_]{3,64}",
+    re.IGNORECASE,
+)
+_WATCH_ATTR_PREFIX_RE = re.compile(
+    r"^\s*(?:🆔|📢|📣|📌|🔗|✅|💠|🔻|🔺|👉|👈|🌐|📲|📱|✉️|📧|▶️|⬅️|➡️|▪️|▫️|•|·|-|\*)*\s*"
+    r"(?:منبع|کانال|آیدی|ایدی|عضویت|لینک(?:\s+(?:عضویت|کانال|خبر|سایت|اصلی|خرید|دانلود))?|"
+    r"آدرس(?:\s+سایت)?|سایت|وب\s*سایت|وبسایت|تلگرام|ایتا|روبیکا|سروش|اینستاگرام|پیج|واتساپ|ایمیل|"
+    r"join|channel|source|via|credit|id|link|url|site|website|telegram|instagram|whatsapp|follow(?:\s+us)?)\s*[:：\-]?\s*",
+    re.IGNORECASE,
+)
+_WATCH_ONLY_LABEL_RE = re.compile(
+    r"^\s*(?:🆔|📢|📣|📌|🔗|✅|💠|🔻|🔺|👉|👈|🌐|📲|📱|✉️|📧|▶️|⬅️|➡️|▪️|▫️|•|·|-|\*|—|–|:|：|\||\s)*"
+    r"(?:(?:منبع|کانال|آیدی|ایدی|عضویت|لینک(?:\s+(?:عضویت|کانال|خبر|سایت|اصلی|خرید|دانلود))?|"
+    r"آدرس(?:\s+سایت)?|سایت|وب\s*سایت|وبسایت|تلگرام|ایتا|روبیکا|سروش|اینستاگرام|پیج|واتساپ|ایمیل|"
+    r"join|channel|source|via|credit|id|link|url|site|website|telegram|instagram|whatsapp|follow(?:\s+us)?)"
+    r"(?:\s+(?:ما|رسمی|اصلی|خبر|بله|تلگرام))?)?"
+    r"(?:🆔|📢|📣|📌|🔗|✅|💠|🔻|🔺|👉|👈|🌐|📲|📱|✉️|📧|▶️|⬅️|➡️|▪️|▫️|•|·|-|\*|—|–|:|：|\||\(|\)|\[|\]|\{|\}|\s)*$",
+    re.IGNORECASE,
+)
+_WATCH_EMPTY_WRAPPER_RE = re.compile(r"\(\s*\)|\[\s*\]|\{\s*\}")
+
+
+def _strip_watch_link_tokens(text: str) -> str:
+    """Remove URLs, emails, short links, bare domains, and @mentions from text."""
+    s = _WATCH_HTML_ANCHOR_RE.sub(lambda m: m.group(1), text)
+
+    def _replace_md_link(m: re.Match[str]) -> str:
+        label = (m.group(1) or "").strip()
+        if not label:
+            return " "
+        # If the clickable label itself is just a URL/ID, drop it completely.
+        cleaned_label = _strip_watch_link_tokens_raw(label).strip()
+        return cleaned_label if cleaned_label else " "
+
+    s = _WATCH_MD_LINK_RE.sub(_replace_md_link, s)
+    return _strip_watch_link_tokens_raw(s)
+
+
+def _strip_watch_link_tokens_raw(text: str) -> str:
+    s = _WATCH_SCHEME_URL_RE.sub(" ", text)
+    s = _WATCH_WWW_URL_RE.sub(" ", s)
+    s = _WATCH_EMAIL_RE.sub(" ", s)
+    s = _WATCH_SOCIAL_LINK_RE.sub(" ", s)
+    s = _WATCH_BARE_DOMAIN_RE.sub(" ", s)
+    s = _WATCH_ANY_MENTION_RE.sub(" ", s)
+    return s
+
+
+def strip_all_ids_and_links_and_rebrand(
+    text: str,
+    my_channel_tag: str,
+    extra_source_usernames: Iterable[str] = (),
+) -> str:
+    """
+    Strictly remove every @id, URL, short link, bare domain, email, and attribution footer
+    (even when written inline as plain text), then append my_channel_tag cleanly at the end.
+    """
+    my_tag = normalize_channel_tag(my_channel_tag)
+    if not text or not text.strip():
+        return my_tag if my_tag else ""
+
+    # Prepare handle patterns for explicit source usernames.
+    # Always match @username; only match bare plain-text usernames without @
+    # when they look like distinct handles (contain '_' or digit, or are >= 8 chars),
+    # or when they appear alone on an attribution line.
+    at_patterns: List[re.Pattern[str]] = []
+    bare_handle_patterns: List[re.Pattern[str]] = []
+    bare_exact_set: set[str] = set()
+    for uname in extra_source_usernames:
+        raw_u = (uname or "").strip()
+        if not raw_u or "ble.ir/join/" in raw_u.lower() or "bale.ai/join/" in raw_u.lower():
+            continue
+        norm_u = normalize_channel_tag(raw_u)
+        if not norm_u.startswith("@"):
+            continue
+        clean_u = norm_u.lstrip("@")
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,64}", clean_u):
+            continue
+        at_patterns.append(re.compile(rf"(?<![A-Za-z0-9._%+-])@{re.escape(clean_u)}(?![A-Za-z0-9_])", re.IGNORECASE))
+        bare_exact_set.add(clean_u.casefold())
+        if ("_" in clean_u or any(ch.isdigit() for ch in clean_u)) and len(clean_u) >= 4:
+            bare_handle_patterns.append(re.compile(rf"(?<![A-Za-z0-9_]){re.escape(clean_u)}(?![A-Za-z0-9_])", re.IGNORECASE))
+
+    cleaned_lines: List[str] = []
+    for raw_line in text.strip().splitlines():
+        line = raw_line.strip()
+        if not line:
+            cleaned_lines.append("")
+            continue
+
+        # Drop pure signature/attribution lines whose payload is just a known bare handle.
+        attr_match = _WATCH_ATTR_PREFIX_RE.match(line)
+        if attr_match:
+            remainder = line[attr_match.end():].strip()
+            rem_norm = remainder.lstrip("@").strip("()[]{}:：|•·-–—.,!؟? ").casefold()
+            if rem_norm and rem_norm in bare_exact_set:
+                continue
+
+        # Strip explicit source @mentions & distinctive bare source handles.
+        updated = line
+        for pat in at_patterns:
+            updated = pat.sub(" ", updated)
+        for pat in bare_handle_patterns:
+            updated = pat.sub(" ", updated)
+
+        # Strip all links (HTML, markdown, scheme URLs, www, emails, short links, bare domains) and @mentions.
+        updated = _strip_watch_link_tokens(updated)
+
+        # Also drop lines that were pure attribution + removed link/ID (e.g. "لینک عضویت:" or "منبع: ").
+        if _WATCH_ONLY_LABEL_RE.match(updated):
+            continue
+
+        # If a line started with an attribution prefix and what's left is empty punctuation, drop it.
+        if attr_match and len(re.sub(r"[\s:：\-–—|•·()\[\]{}.,!؟?]", "", updated)) == 0:
+            continue
+
+        # Clean empty wrappers and collapse spaces.
+        updated = _WATCH_EMPTY_WRAPPER_RE.sub(" ", updated)
+        updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
+        # Trim dangling separators left behind after stripping a trailing link/ID.
+        updated = re.sub(r"\s*[:：|•·\-–—]+\s*$", "", updated).strip()
+        updated = re.sub(r"^\s*[|•·\-–—]+\s*", "", updated).strip()
+
+        if not updated or _WATCH_ONLY_LABEL_RE.match(updated):
+            continue
+        cleaned_lines.append(updated)
+
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines).strip())
+    if my_tag:
+        if body:
+            return f"{body}\n\n{my_tag}"
+        return my_tag
+    return body
 
 
 def apply_one_in_ten_sentence(text: str, post_number: int, custom_sentence: str) -> Tuple[str, bool]:
@@ -961,6 +1142,7 @@ class SupabaseStore:
         channel_username: str = "",
         channel_title: str = "",
         notes: Optional[str] = None,
+        is_active: bool = True,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "feature_type": feature_type,
@@ -968,18 +1150,34 @@ class SupabaseStore:
             "channel_id": channel_id,
             "channel_username": channel_username,
             "channel_title": channel_title,
-            "is_active": True,
+            "is_active": bool(is_active),
         }
         if notes is not None:
             payload["notes"] = notes
-        rows = await self._request(
-            "POST",
-            "/bale_bot_channels",
-            params={"on_conflict": "feature_type,channel_ref"},
-            json_body=payload,
-            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
-        )
+        try:
+            rows = await self._request(
+                "POST",
+                "/bale_bot_channels",
+                params={"on_conflict": "feature_type,channel_ref"},
+                json_body=payload,
+                extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            )
+        except SupabaseError as exc:
+            if feature_type == REALTIME_WATCH_FEATURE and ("23514" in str(exc) or "check constraint" in str(exc).lower()):
+                raise SupabaseError(
+                    "قید feature_type در جدول bale_bot_channels مقدار realtime_watch را نمی‌پذیرد؛ "
+                    "لطفاً محدودیت CHECK ستون feature_type را یک‌بار در Supabase به‌روز کنید."
+                ) from exc
+            raise
         return rows[0] if rows else payload
+
+    async def set_channels_active(self, feature_type: str, is_active: bool) -> None:
+        await self._request(
+            "PATCH",
+            "/bale_bot_channels",
+            params={"feature_type": f"eq.{feature_type}"},
+            json_body={"is_active": bool(is_active)},
+        )
 
     async def remove_channel(self, channel_uuid: str) -> None:
         await self._request("DELETE", "/bale_bot_channels", params={"id": f"eq.{channel_uuid}"})
@@ -2919,7 +3117,18 @@ class PipelineOrchestrator:
         self._lock_queue = asyncio.Lock()
         self._lock_schedule = asyncio.Lock()
         self._lock_publish = asyncio.Lock()
+        self._lock_watch = asyncio.Lock()
         self._last_f2_publish_at: Optional[float] = None
+        # Real-time watch state (runs concurrently with Features 1, 2, and 3).
+        self._watch_enabled_override: Optional[bool] = None
+        self._watch_cache_all_channels: List[Dict[str, Any]] = []
+        self._watch_cache_expires_at: float = 0.0
+        self._watch_known_ids: Dict[int, set[int]] = {}
+        self._watch_baselined: set[int] = set()
+        self._watch_sent_total: int = 0
+        self._watch_last_sent_at: Optional[str] = None
+        self._watch_last_error: str = ""
+        self._watch_last_check_at: Optional[str] = None
 
     def is_running(self, feature_num: int) -> bool:
         if feature_num == 1:
@@ -3547,6 +3756,231 @@ class PipelineOrchestrator:
                 await self.store.add_log("ERROR", "feature3", "خطا در پایپ‌لاین تحلیل رقبا", str(exc))
                 return status
 
+    def invalidate_watch_cache(self) -> None:
+        self._watch_cache_expires_at = 0.0
+
+    def set_watch_enabled(self, enabled: bool) -> None:
+        self._watch_enabled_override = bool(enabled)
+        self._watch_cache_expires_at = 0.0
+
+    def _compute_watch_enabled(self, all_channels: List[Dict[str, Any]]) -> bool:
+        if self._watch_enabled_override is not None:
+            return self._watch_enabled_override
+        if not all_channels:
+            return True
+        return any(bool(ch.get("is_active", True)) for ch in all_channels)
+
+    def watch_status_summary(self) -> Dict[str, Any]:
+        all_channels = list(self._watch_cache_all_channels)
+        enabled = self._compute_watch_enabled(all_channels)
+        return {
+            "enabled": enabled,
+            "channel_count": len(all_channels),
+            "active_count": sum(1 for ch in all_channels if ch.get("is_active", True)),
+            "sent_total": self._watch_sent_total,
+            "last_sent_at": self._watch_last_sent_at,
+            "last_error": self._watch_last_error,
+            "running": self._lock_watch.locked(),
+        }
+
+    async def _refresh_watch_channels(self, force: bool = False) -> Tuple[List[Dict[str, Any]], bool]:
+        loop_now = asyncio.get_running_loop().time()
+        if not force and loop_now < self._watch_cache_expires_at:
+            return list(self._watch_cache_all_channels), self._compute_watch_enabled(self._watch_cache_all_channels)
+        try:
+            all_channels = await self.store.list_channels(REALTIME_WATCH_FEATURE, active_only=False)
+            self._watch_cache_all_channels = list(all_channels or [])
+            self._watch_cache_expires_at = loop_now + REALTIME_WATCH_CACHE_SECONDS
+            # Keep override aligned with persisted DB rows when rows exist.
+            if self._watch_cache_all_channels:
+                self._watch_enabled_override = any(bool(ch.get("is_active", True)) for ch in self._watch_cache_all_channels)
+            return list(self._watch_cache_all_channels), self._compute_watch_enabled(self._watch_cache_all_channels)
+        except Exception as exc:
+            self._watch_last_error = str(exc)[:300]
+            self._watch_cache_expires_at = loop_now + min(15.0, REALTIME_WATCH_CACHE_SECONDS)
+            logger.debug("Could not refresh realtime_watch channels: %s", exc)
+            return list(self._watch_cache_all_channels), self._compute_watch_enabled(self._watch_cache_all_channels)
+
+    async def baseline_watch_channel(self, channel_id: int) -> int:
+        """Mark existing messages of a newly added watch channel as seen so old backlog is never spammed."""
+        cid = int(channel_id)
+        msgs = await self.userbot.read_channel_messages(cid, limit=REALTIME_WATCH_READ_LIMIT)
+        known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+        newly_marked = 0
+        for m in msgs:
+            if m.message_id in known:
+                continue
+            raw_text = self._extract_message_text(m)
+            await self.store.mark_post_processed(
+                REALTIME_WATCH_FEATURE,
+                cid,
+                m.message_id,
+                m.date,
+                compute_content_hash(raw_text) if raw_text else f"media:{m.message_id}",
+            )
+            known.add(m.message_id)
+            newly_marked += 1
+        self._watch_known_ids[cid] = known
+        self._watch_baselined.add(cid)
+        return newly_marked
+
+    async def poll_realtime_watch_once(self) -> int:
+        """
+        Check all active realtime_watch channels for brand-new posts and immediately repost them
+        with every ID/link removed (even plain text) and replaced by my_channel_tag.
+        Runs independently from Features 1, 2, and 3; only _lock_publish is shared during the send call.
+        """
+        if self._lock_watch.locked() or not self.userbot.is_authenticated:
+            return 0
+
+        async with self._lock_watch:
+            all_channels, enabled = await self._refresh_watch_channels()
+            if not enabled or not all_channels:
+                return 0
+            active_channels = [ch for ch in all_channels if ch.get("is_active", True)]
+            if not active_channels:
+                return 0
+
+            cfg = await self.store.get_settings()
+            if not cfg.get("target_channel_ref") and not cfg.get("target_channel_id"):
+                return 0
+            try:
+                target_id = await self._ensure_target_channel_id(cfg)
+            except Exception as exc:
+                self._watch_last_error = str(exc)[:300]
+                logger.debug("Realtime watch could not resolve target channel: %s", exc)
+                return 0
+
+            my_tag = normalize_channel_tag(cfg.get("my_channel_tag") or "")
+            self._watch_last_check_at = datetime.now(timezone.utc).isoformat()
+            sent_this_tick = 0
+
+            for ch in active_channels:
+                channel_ref = ch.get("channel_ref") or ""
+                try:
+                    cid = ch.get("channel_id")
+                    resolved_uname = ch.get("channel_username") or ""
+                    if not cid:
+                        resolved = await self.userbot.resolve_channel(channel_ref, auto_join=True)
+                        cid = int(resolved.channel_id)
+                        resolved_uname = resolved.username or resolved_uname
+                        await self.store.add_channel(
+                            REALTIME_WATCH_FEATURE,
+                            channel_ref,
+                            channel_id=cid,
+                            channel_username=resolved_uname,
+                            channel_title=resolved.title,
+                            is_active=bool(ch.get("is_active", True)),
+                        )
+                        ch["channel_id"] = cid
+                        ch["channel_username"] = resolved_uname
+                    cid = int(cid)
+                    if cid == int(target_id):
+                        # Never repost from the target channel into itself.
+                        continue
+
+                    msgs = await self.userbot.read_channel_messages(cid, limit=REALTIME_WATCH_READ_LIMIT)
+                    if not msgs:
+                        continue
+
+                    # On first observation after boot/add, load processed IDs from Supabase;
+                    # if this channel has never been baselined yet, record current history without spamming.
+                    if cid not in self._watch_known_ids:
+                        known = await self.store.get_processed_message_ids(REALTIME_WATCH_FEATURE, cid)
+                        self._watch_known_ids[cid] = known
+                        if not known:
+                            for m in msgs:
+                                raw_t = self._extract_message_text(m)
+                                await self.store.mark_post_processed(
+                                    REALTIME_WATCH_FEATURE,
+                                    cid,
+                                    m.message_id,
+                                    m.date,
+                                    compute_content_hash(raw_t) if raw_t else f"media:{m.message_id}",
+                                )
+                                known.add(m.message_id)
+                            self._watch_baselined.add(cid)
+                            logger.info(
+                                "Realtime watch baselined %d existing message(s) for channel %s (%s).",
+                                len(known),
+                                channel_ref,
+                                cid,
+                            )
+                            continue
+                        self._watch_baselined.add(cid)
+
+                    known_ids = self._watch_known_ids[cid]
+                    new_msgs = [m for m in msgs if m.message_id not in known_ids]
+                    if not new_msgs:
+                        continue
+
+                    source_unames = [x for x in (resolved_uname, channel_ref) if x]
+                    # Read fresh target tag just before sending in case admin updated it mid-run.
+                    fresh_cfg = await self.store.get_settings()
+                    live_my_tag = normalize_channel_tag(fresh_cfg.get("my_channel_tag") or my_tag)
+
+                    for m in new_msgs:
+                        raw_text = self._extract_message_text(m)
+                        has_media = getattr(m, "document", None) is not None
+                        cleaned_text = strip_all_ids_and_links_and_rebrand(
+                            raw_text,
+                            live_my_tag,
+                            extra_source_usernames=source_unames,
+                        )
+                        if not has_media and not cleaned_text.strip():
+                            # Nothing left to post after removing links/IDs and no channel tag configured.
+                            await self.store.mark_post_processed(
+                                REALTIME_WATCH_FEATURE, cid, m.message_id, m.date, "empty_after_strip"
+                            )
+                            known_ids.add(m.message_id)
+                            continue
+
+                        try:
+                            async with self._lock_publish:
+                                if has_media:
+                                    await self.userbot.repost_media_message(m, int(target_id), cleaned_text)
+                                else:
+                                    await self.userbot.send_text_post(int(target_id), cleaned_text)
+
+                            await self.store.mark_post_processed(
+                                REALTIME_WATCH_FEATURE,
+                                cid,
+                                m.message_id,
+                                m.date,
+                                compute_content_hash(cleaned_text or f"media:{m.message_id}"),
+                            )
+                            known_ids.add(m.message_id)
+                            if len(known_ids) > 1000:
+                                self._watch_known_ids[cid] = set(sorted(known_ids)[-500:])
+                                known_ids = self._watch_known_ids[cid]
+                            sent_this_tick += 1
+                            self._watch_sent_total += 1
+                            self._watch_last_sent_at = datetime.now(timezone.utc).isoformat()
+                            self._watch_last_error = ""
+                            await self.store.add_log(
+                                "INFO",
+                                REALTIME_WATCH_FEATURE,
+                                f"ارسال لحظه‌ای پیام {m.message_id} از {ch.get('channel_title') or channel_ref} انجام شد.",
+                            )
+                        except Exception as post_exc:
+                            self._watch_last_error = str(post_exc)[:300]
+                            await self.store.add_log(
+                                "ERROR",
+                                REALTIME_WATCH_FEATURE,
+                                f"خطا در ارسال لحظه‌ای پیام {m.message_id} از {channel_ref}",
+                                str(post_exc),
+                            )
+                            logger.exception(
+                                "Realtime watch failed to send message %s from %s",
+                                m.message_id,
+                                channel_ref,
+                            )
+                except Exception as ch_exc:
+                    self._watch_last_error = str(ch_exc)[:300]
+                    logger.debug("Realtime watch error on channel %s: %s", channel_ref, ch_exc)
+
+            return sent_this_tick
+
     async def process_due_queue_once(self) -> int:
         if self._lock_queue.locked() or not self.userbot.is_authenticated:
             return 0
@@ -3610,6 +4044,7 @@ class AutomationScheduler:
         self.orchestrator = orchestrator
         self._stop_event = asyncio.Event()
         self._cycle_task: Optional[asyncio.Task] = None
+        self._watch_task: Optional[asyncio.Task] = None
         self._next_cycle_at: Optional[datetime] = None
         self._last_restore_attempt_at: Optional[float] = None
 
@@ -3707,11 +4142,33 @@ class AutomationScheduler:
         )
         logger.info("Automatic feature cycle finished: %s", summary)
 
+    async def _watch_loop(self) -> None:
+        """Continuously monitor realtime_watch channels in parallel with Features 1, 2, and 3."""
+        logger.info(
+            "Realtime watch loop started (poll interval: %.1fs).",
+            REALTIME_WATCH_POLL_SECONDS,
+        )
+        while not self._stop_event.is_set():
+            try:
+                if self.userbot.is_authenticated:
+                    await self.orchestrator.poll_realtime_watch_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.exception("Realtime watch loop iteration failed: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=REALTIME_WATCH_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+        logger.info("Realtime watch loop stopped.")
+
     async def run_forever(self) -> None:
         logger.info(
-            "AutomationScheduler started: one sequential 1->2->3 cycle every %d hours.",
+            "AutomationScheduler started: one sequential 1->2->3 cycle every %d hours (realtime watch active in parallel).",
             AUTOMATION_CYCLE_HOURS,
         )
+        if self._watch_task is None or self._watch_task.done():
+            self._watch_task = asyncio.create_task(self._watch_loop(), name="realtime_watch_loop")
         while not self._stop_event.is_set():
             try:
                 if self.userbot.is_authenticated:
@@ -3775,11 +4232,16 @@ class AutomationScheduler:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._cycle_task is not None:
-            if not self._cycle_task.done():
-                self._cycle_task.cancel()
-            await asyncio.gather(self._cycle_task, return_exceptions=True)
-            self._cycle_task = None
+        tasks_to_stop = []
+        for attr in ("_cycle_task", "_watch_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                tasks_to_stop.append(task)
+                setattr(self, attr, None)
+        if tasks_to_stop:
+            await asyncio.gather(*tasks_to_stop, return_exceptions=True)
         logger.info("AutomationScheduler stopped.")
 
 
@@ -3943,6 +4405,17 @@ class BaleControlBot:
         insp_count = len(await self.store.list_channels("inspiration", active_only=True))
         copy_count = len(await self.store.list_channels("copy_source", active_only=True))
         comp_count = len(await self.store.list_channels("competitor", active_only=True))
+        watch_all: List[Dict[str, Any]] = []
+        try:
+            watch_all = await self.store.list_channels(REALTIME_WATCH_FEATURE, active_only=False)
+        except Exception as watch_exc:
+            logger.debug("Could not load realtime_watch count for dashboard: %s", watch_exc)
+        watch_count = len(watch_all)
+        watch_enabled = self.orchestrator.watch_status_summary()["enabled"]
+        if watch_all:
+            watch_enabled = any(bool(ch.get("is_active", True)) for ch in watch_all)
+        watch_icon = "✅ روشن" if watch_enabled else "⛔ خاموش"
+        watch_sent = self.orchestrator.watch_status_summary()["sent_total"]
 
         ub_status = "🟢 متصل و آماده" if self.userbot.is_connected else (
             "🟡 احراز شده (در حال اتصال مجدد)" if self.userbot.is_authenticated else "🔴 متصل نیست (نیاز به ورود/قفل‌گشایی)"
@@ -3966,6 +4439,7 @@ class BaleControlBot:
             f"💡 ویژگی ۱ (الهام و تولید): {f1_icon} | کانال‌ها: {insp_count}\n"
             f"📋 ویژگی ۲ (کپی هوشمند): {f2_icon} | کانال‌ها: {copy_count}\n"
             f"🕵️ ویژگی ۳ (تحلیل رقبا): {f3_icon} | رقبا: {comp_count}\n"
+            f"⚡ گوش‌به‌زنگ لحظه‌ای: {watch_icon} | کانال‌ها: {watch_count} | ارسال‌شده: {watch_sent}\n"
             f"⏱ چرخه خودکار: هر {AUTOMATION_CYCLE_HOURS} ساعت، ویژگی‌های روشن به ترتیب ۱ ← ۲ ← ۳\n"
             f"⏳ صف انتشار زمان‌بندی‌شده: {pending_q} پست\n"
             f"🔢 شمارنده جمله اختصاصی (۱ در ۱۰): {copy_counter} (تا درج بعدی: {rem_to_10} پست)"
@@ -3974,9 +4448,9 @@ class BaleControlBot:
         kb = self._kb([
             [("📢 تنظیمات کانال هدف و امضا", "menu:target"), ("🎛 مدیریت ویژگی‌ها و اجرا", "menu:features")],
             [("💡 کانال‌های الهام (ویژگی ۱)", "menu:ch_insp"), ("📋 کانال‌های کپی (ویژگی ۲)", "menu:ch_copy")],
-            [("🕵️ رقبا و تشخیص نیش (ویژگی ۳)", "menu:ch_comp"), ("🔐 مدیریت سشن یوزربات", "menu:session")],
-            [("🛡 تنظیمات ثبت‌نام و امنیت", "menu:auth_settings"), ("📜 گزارش خطاها و فعالیت‌ها", "menu:logs")],
-            [("🔄 بروزرسانی داشبورد", "menu:home")],
+            [("🕵️ رقبا و تشخیص نیش (ویژگی ۳)", "menu:ch_comp"), ("⚡ کانال‌های گوش‌به‌زنگ (لحظه‌ای)", "menu:ch_watch")],
+            [("🔐 مدیریت سشن یوزربات", "menu:session"), ("🛡 تنظیمات ثبت‌نام و امنیت", "menu:auth_settings")],
+            [("📜 گزارش خطاها و فعالیت‌ها", "menu:logs"), ("🔄 بروزرسانی داشبورد", "menu:home")],
         ])
         await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
 
@@ -4065,12 +4539,14 @@ class BaleControlBot:
             "inspiration": ("💡 مدیریت کانال‌های الهام (ویژگی ۱)", "ch_insp"),
             "copy_source": ("📋 مدیریت کانال‌های کپی (ویژگی ۲)", "ch_copy"),
             "competitor": ("🕵️ مدیریت کانال‌های رقیب (ویژگی ۳)", "ch_comp"),
+            REALTIME_WATCH_FEATURE: ("⚡ کانال‌های گوش‌به‌زنگ (ارسال لحظه‌ای)", "ch_watch"),
         }
         if feature_type not in titles:
             await self._render_dashboard(chat_id, message_id)
             return
         heading, _ = titles[feature_type]
-        channels = await self.store.list_channels(feature_type, active_only=True)
+        is_watch = feature_type == REALTIME_WATCH_FEATURE
+        channels = await self.store.list_channels(feature_type, active_only=not is_watch)
         cfg = await self.store.get_settings()
 
         per_page = 10
@@ -4083,6 +4559,20 @@ class BaleControlBot:
         if feature_type == "competitor":
             lines.append(f"🎯 موضوع (نیش) تشخیص‌داده‌شده: {cfg.get('detected_niche') or 'هنوز تحلیل نشده'}")
             lines.append("")
+        elif is_watch:
+            w_summary = self.orchestrator.watch_status_summary()
+            w_enabled = any(bool(ch.get("is_active", True)) for ch in channels) if channels else w_summary["enabled"]
+            w_icon = "✅ روشن (همیشه گوش‌به‌زنگ)" if w_enabled else "⛔ متوقف‌شده"
+            lines.append(f"وضعیت: {w_icon}")
+            lines.append(
+                f"هر پست جدید این کانال‌ها بلافاصله (حدود هر {int(REALTIME_WATCH_POLL_SECONDS)} ثانیه بررسی)، "
+                "بدون هیچ آیدی یا لینکی (حتی داخل متن) و با آیدی کانال شما ارسال می‌شود."
+            )
+            lines.append(f"📊 مجموع ارسال‌شده از زمان روشن شدن ربات: {w_summary['sent_total']} پست")
+            if w_summary["last_sent_at"]:
+                lines.append(f"🕒 آخرین ارسال لحظه‌ای: {self._fmt_dt(w_summary['last_sent_at'])}")
+            lines.append("ℹ️ این بخش به‌صورت موازی اجرا می‌شود و مزاحم ویژگی‌های ۱، ۲ و ۳ نمی‌شود.")
+            lines.append("")
 
         if not channels:
             lines.append("هیچ کانالی در این فهرست ثبت نشده است.")
@@ -4091,10 +4581,18 @@ class BaleControlBot:
                 lines.append(f"📄 صفحه {page + 1} از {total_pages} (مجموع: {len(channels)} کانال)")
             for idx, ch in enumerate(channels, start=1):
                 title = ch.get("channel_title") or ch["channel_ref"]
-                lines.append(f"{idx}. {title} ({ch['channel_ref']})")
+                if is_watch:
+                    state_dot = "🟢" if ch.get("is_active", True) else "⏸"
+                    lines.append(f"{idx}. {state_dot} {title} ({ch['channel_ref']})")
+                else:
+                    lines.append(f"{idx}. {title} ({ch['channel_ref']})")
 
         rows: List[List[tuple[str, str]]] = [[("➕ افزودن کانال جدید", f"ask:add_{feature_type}")]]
-        if feature_type == "competitor":
+        if is_watch:
+            w_enabled = any(bool(ch.get("is_active", True)) for ch in channels) if channels else self.orchestrator.watch_status_summary()["enabled"]
+            toggle_label = "⏸ متوقف کردن گوش‌به‌زنگ" if w_enabled else "▶️ روشن کردن گوش‌به‌زنگ"
+            rows.append([(toggle_label, "watch:toggle")])
+        elif feature_type == "competitor":
             rows.append([("🔎 فقط پیدا کردن و افزودن رقیب‌های جدید", "discover:competitors")])
             rows.append([("🚀 اجرای کامل ویژگی ۳", "run:3")])
 
@@ -4132,13 +4630,15 @@ class BaleControlBot:
             f"   نتیجه: {cfg.get('last_status_f2') or '—'}\n\n"
             f"3️⃣ ویژگی ۳ (تحلیل رقبا و محتوای رقابتی): {f3}\n"
             f"   آخرین اجرا: {self._fmt_dt(cfg.get('last_run_f3'))}\n"
-            f"   نتیجه: {cfg.get('last_status_f3') or '—'}"
+            f"   نتیجه: {cfg.get('last_status_f3') or '—'}\n\n"
+            f"⚡ گوش‌به‌زنگ لحظه‌ای به‌صورت موازی و پیوسته همراه با این ویژگی‌ها فعال است (مدیریت از منوی کانال‌های گوش‌به‌زنگ)."
         )
 
         kb = self._kb([
             [("🔁 تغییر وضعیت ویژگی ۱", "toggle:1"), ("▶️ اجرای فوری ویژگی ۱", "run:1")],
             [("🔁 تغییر وضعیت ویژگی ۲", "toggle:2"), ("▶️ اجرای فوری ویژگی ۲", "run:2")],
             [("🔁 تغییر وضعیت ویژگی ۳", "toggle:3"), ("▶️ اجرای فوری ویژگی ۳", "run:3")],
+            [("⚡ کانال‌های گوش‌به‌زنگ (ارسال لحظه‌ای)", "menu:ch_watch")],
             [("🔙 بازگشت به داشبورد", "menu:home")],
         ])
         await self.edit_or_send(chat_id, message_id, text, reply_markup=kb)
@@ -4615,27 +5115,50 @@ class BaleControlBot:
             if not ref:
                 await self.send_text(chat_id, "❌ شناسه یا لینک کانال معتبر نیست.")
                 return
+            is_watch = feature_type == REALTIME_WATCH_FEATURE
             cid: Optional[int] = None
             uname = ""
             title = ""
             if self.userbot.is_authenticated:
                 try:
                     resolved = await self.userbot.resolve_channel(
-                        ref, auto_join=(feature_type in ("inspiration", "copy_source"))
+                        ref, auto_join=(feature_type in ("inspiration", "copy_source", REALTIME_WATCH_FEATURE))
                     )
                     cid = resolved.channel_id
                     uname = resolved.username
                     title = resolved.title
                 except Exception as exc:
                     await self.send_text(chat_id, f"⚠️ کانال ثبت شد ولی هم‌اکنون در بله قابل رزولوشن نبود: {exc}")
-            await self.store.add_channel(
-                feature_type=feature_type,
-                channel_ref=ref,
-                channel_id=cid,
-                channel_username=uname,
-                channel_title=title,
-            )
-            await self.send_text(chat_id, f"✅ کانال `{title or ref}` به فهرست اضافه شد.")
+            add_active = True
+            if is_watch:
+                add_active = bool(self.orchestrator.watch_status_summary()["enabled"])
+            try:
+                await self.store.add_channel(
+                    feature_type=feature_type,
+                    channel_ref=ref,
+                    channel_id=cid,
+                    channel_username=uname,
+                    channel_title=title,
+                    is_active=add_active,
+                )
+            except Exception as db_exc:
+                await self.send_text(chat_id, f"❌ خطا در ذخیره کانال: {db_exc}")
+                await self._render_channels_menu(chat_id, feature_type)
+                return
+            if is_watch:
+                if cid and self.userbot.is_authenticated:
+                    try:
+                        await self.orchestrator.baseline_watch_channel(cid)
+                    except Exception as base_exc:
+                        logger.debug("Could not baseline newly added watch channel %s: %s", cid, base_exc)
+                self.orchestrator.invalidate_watch_cache()
+                await self.send_text(
+                    chat_id,
+                    f"✅ کانال `{title or ref}` به فهرست گوش‌به‌زنگ لحظه‌ای اضافه شد.\n"
+                    "از این لحظه هر پست جدیدی در آن منتشر شود، فوراً بدون هیچ آیدی یا لینکی با آیدی کانال شما ارسال می‌شود.",
+                )
+            else:
+                await self.send_text(chat_id, f"✅ کانال `{title or ref}` به فهرست اضافه شد.")
             await self._render_channels_menu(chat_id, feature_type)
             return
 
@@ -4713,6 +5236,25 @@ class BaleControlBot:
             await self._render_channels_menu(chat_id, "copy_source", message_id, page=0)
         elif data == "menu:ch_comp":
             await self._render_channels_menu(chat_id, "competitor", message_id, page=0)
+        elif data == "menu:ch_watch":
+            await self._render_channels_menu(chat_id, REALTIME_WATCH_FEATURE, message_id, page=0)
+        elif data == "watch:toggle":
+            all_watch = await self.store.list_channels(REALTIME_WATCH_FEATURE, active_only=False)
+            cur_enabled = (
+                any(bool(ch.get("is_active", True)) for ch in all_watch)
+                if all_watch
+                else self.orchestrator.watch_status_summary()["enabled"]
+            )
+            new_enabled = not cur_enabled
+            if all_watch:
+                await self.store.set_channels_active(REALTIME_WATCH_FEATURE, new_enabled)
+            self.orchestrator.set_watch_enabled(new_enabled)
+            await self.store.add_log(
+                "INFO",
+                REALTIME_WATCH_FEATURE,
+                f"حالت گوش‌به‌زنگ لحظه‌ای توسط مدیر {'روشن' if new_enabled else 'متوقف'} شد.",
+            )
+            await self._render_channels_menu(chat_id, REALTIME_WATCH_FEATURE, message_id, page=0)
         elif data.startswith("chpage:"):
             parts = data.split(":", 2)
             if len(parts) == 3 and parts[2].isdigit():
@@ -4818,6 +5360,7 @@ class BaleControlBot:
                 "add_inspiration": "💡 لطفاً یوزرنیم یا لینک کانال **الهام** (ویژگی ۱) را ارسال کنید:",
                 "add_copy_source": "📋 لطفاً یوزرنیم یا لینک کانال **مبدا کپی** (ویژگی ۲) را ارسال کنید:",
                 "add_competitor": "🕵️ لطفاً یوزرنیم یا لینک کانال **رقیب** (ویژگی ۳) را ارسال کنید:",
+                "add_realtime_watch": "⚡ لطفاً یوزرنیم، لینک یا شناسه کانال **گوش‌به‌زنگ لحظه‌ای** را ارسال کنید.\nپست‌های جدید این کانال بلافاصله بدون هیچ آیدی یا لینکی با آیدی کانال شما ارسال می‌شوند:",
                 "edit_admin_id": "🆔 لطفاً **شناسه عددی جدید مدیر (`ADMIN_USER_ID`)** را ارسال کنید:",
                 "edit_bale_phone": "📱 لطفاً **شماره موبایل جدید حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789`):",
                 "edit_secret_password": "🔑 لطفاً **رمز امنیتی جدید (`SESSION_SECRET_PASSWORD`)** را (حداقل ۶ کاراکتر) ارسال کنید:",
@@ -4830,11 +5373,13 @@ class BaleControlBot:
 
         elif data.startswith("delch:"):
             parts = data.split(":", 2)
-            if len(parts) != 3 or parts[1] not in ("inspiration", "copy_source", "competitor") or not parts[2]:
+            if len(parts) != 3 or parts[1] not in ("inspiration", "copy_source", "competitor", REALTIME_WATCH_FEATURE) or not parts[2]:
                 await self._render_dashboard(chat_id, message_id)
                 return
             _, feature_type, ch_uuid = parts
             await self.store.remove_channel(ch_uuid)
+            if feature_type == REALTIME_WATCH_FEATURE:
+                self.orchestrator.invalidate_watch_cache()
             await self._render_channels_menu(chat_id, feature_type, message_id)
 
         elif data.startswith("toggle:"):
