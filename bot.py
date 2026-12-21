@@ -28,7 +28,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import httpx
 from aiohttp import web
 from baleclient import Client
-from baleclient.enums import AuthErrors, ChatType, GroupType, PeerType, SendCodeType
+from baleclient.enums import ChatType, GroupType, PeerType, SendCodeType
 from baleclient.exceptions import BaleClientError, BaleError
 from baleclient.methods import StartPhoneAuth, ValidateCode, ValidatePassword
 from baleclient.types import FileInput, FullGroup, Message
@@ -50,6 +50,12 @@ AUTOMATION_CYCLE_HOURS = 2
 COPY_POSTS_PER_CHANNEL = 10
 # Minimum pause after a successful Feature 2 send before starting the next copy.
 COPY_POST_INTERVAL_SECONDS = 10.0
+# Maximum number of unread snippets sent to AI per Feature 1/3 batch (only sent items are marked processed).
+MAX_SNIPPETS_PER_AI_BATCH = 24
+# Conservative cap on channels auto-joined when Feature 2's source list is completely empty.
+COPY_DISCOVERY_MAX_CHANNELS = 5
+# Maximum failed attempts allowed on a single web OTP/2FA token.
+MAX_WEB_OTP_ATTEMPTS = 5
 
 
 _BALECLIENT_SCHEMA_SCANNED_MODULES: set[str] = set()
@@ -81,7 +87,6 @@ def install_baleclient_schema_compatibility() -> int:
     their compiled Pydantic schemas use the updated nested model schema.
     """
     try:
-        from pydantic import BaseModel
         from baleclient.types.full_group import FullGroup as BaleFullGroup
         from baleclient.types.member import Member as BaleMember
     except Exception as exc:
@@ -221,7 +226,13 @@ def normalize_channel_tag(tag: str) -> str:
     raw = translate_digits(tag or "").strip()
     if not raw:
         return ""
-    link_match = re.match(r"^(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]+)$", raw, re.IGNORECASE)
+    if "ble.ir/join/" in raw.lower() or "bale.ai/join/" in raw.lower():
+        return ""
+    link_match = re.match(
+        r"^(?:https?://)?(?:www\.)?(?:ble\.ir|bale\.ai|web\.bale\.ai)/([A-Za-z0-9_]+)/?(?:[?#].*)?$",
+        raw,
+        re.IGNORECASE,
+    )
     if link_match:
         raw = link_match.group(1)
     if raw.startswith("@") or raw.lstrip("-").isdigit():
@@ -234,14 +245,27 @@ def normalize_channel_ref(ref: str) -> str:
     raw = translate_digits(ref or "").strip()
     if not raw:
         return ""
-    if "ble.ir/join/" in raw.lower():
+    if "ble.ir/join/" in raw.lower() or "bale.ai/join/" in raw.lower():
         return raw if raw.lower().startswith("http") else f"https://{raw.lstrip('/')}"
-    m = re.match(r"^(?:https?://)?(?:www\.)?ble\.ir/([A-Za-z0-9_]+)/?$", raw, re.IGNORECASE)
+    m = re.match(
+        r"^(?:https?://)?(?:www\.)?(?:ble\.ir|bale\.ai|web\.bale\.ai)/([A-Za-z0-9_]+)/?(?:[?#].*)?$",
+        raw,
+        re.IGNORECASE,
+    )
     if m:
         return f"@{m.group(1)}"
     if raw.lstrip("-").isdigit():
         return raw
     return raw if raw.startswith("@") else f"@{raw}"
+
+
+def contains_channel_tag(text: str, tag: str) -> bool:
+    """Return True if tag appears in text with case-insensitive, identifier-safe boundaries."""
+    clean_tag = normalize_channel_tag(tag)
+    if not clean_tag or not text:
+        return False
+    pattern = re.compile(rf"(?<![A-Za-z0-9._%+-]){re.escape(clean_tag)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return bool(pattern.search(text))
 
 
 def sanitize_and_rebrand_text(
@@ -259,11 +283,28 @@ def sanitize_and_rebrand_text(
 
     extra_patterns = []
     for uname in extra_source_usernames:
-        clean_u = uname.strip().lstrip("@")
-        if clean_u:
-            extra_patterns.append(re.compile(rf"@?{re.escape(clean_u)}\b", re.IGNORECASE))
+        raw_u = (uname or "").strip()
+        if not raw_u or "ble.ir/join/" in raw_u.lower() or "bale.ai/join/" in raw_u.lower():
+            continue
+        norm_u = normalize_channel_tag(raw_u)
+        if not norm_u.startswith("@"):
+            continue
+        clean_u = norm_u.lstrip("@")
+        if clean_u and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,63}", clean_u):
+            # Require explicit @ prefix so ordinary words (e.g. "news", "python") are never rewritten.
+            extra_patterns.append(
+                re.compile(rf"(?<![A-Za-z0-9._%+-])@{re.escape(clean_u)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            )
 
     had_source_attribution = False
+    dup_tag_re = (
+        re.compile(
+            rf"(?:(?<![A-Za-z0-9._%+-]){re.escape(my_tag)}(?![A-Za-z0-9_])\s*){{2,}}",
+            re.IGNORECASE,
+        )
+        if my_tag
+        else None
+    )
     for line in lines:
         if _SIGNATURE_LINE_RE.match(line):
             had_source_attribution = True
@@ -283,8 +324,7 @@ def sanitize_and_rebrand_text(
                 had_source_attribution = True
                 updated = pat.sub(my_tag or "", updated)
 
-        if my_tag:
-            dup_tag_re = re.compile(rf"(?:{re.escape(my_tag)}\s*){{2,}}")
+        if my_tag and dup_tag_re is not None:
             updated = dup_tag_re.sub(f"{my_tag} ", updated)
         updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
 
@@ -297,11 +337,12 @@ def sanitize_and_rebrand_text(
 
     if my_tag:
         lines_final = joined.splitlines()
-        while lines_final and lines_final[-1].strip() == my_tag:
+        my_tag_cf = my_tag.casefold()
+        while lines_final and lines_final[-1].strip().casefold() == my_tag_cf:
             lines_final.pop()
         body = "\n".join(lines_final).strip()
         if body:
-            if my_tag not in body or had_source_attribution:
+            if not contains_channel_tag(body, my_tag) or had_source_attribution:
                 return f"{body}\n\n{my_tag}"
             return body
         return my_tag
@@ -485,11 +526,23 @@ def load_settings() -> Settings:
     load_dotenv()
 
     raw_phone = os.getenv("BALE_PHONE_NUMBER", "").strip()
-    normalized_phone = str(normalize_phone_number(raw_phone)) if raw_phone else ""
+    if raw_phone:
+        try:
+            normalized_phone = str(normalize_phone_number(raw_phone))
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid BALE_PHONE_NUMBER environment variable: {raw_phone!r}") from exc
+    else:
+        normalized_phone = ""
 
     supabase_url = _require_env("SUPABASE_URL").rstrip("/")
     if not supabase_url.startswith("https://"):
         raise ConfigurationError("SUPABASE_URL must start with https://")
+
+    freemodel_base_url = (
+        os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1").strip() or "https://freemodel.in/v1"
+    ).rstrip("/")
+    if not freemodel_base_url.startswith("https://"):
+        raise ConfigurationError("FREEMODEL_BASE_URL must start with https://")
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     freemodel_key = os.getenv("FREEMODEL_API_KEY", "").strip()
@@ -532,9 +585,7 @@ def load_settings() -> Settings:
         groq_api_key=groq_key,
         mistral_api_key=mistral_key,
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
-        freemodel_base_url=(
-            os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1").strip() or "https://freemodel.in/v1"
-        ).rstrip("/"),
+        freemodel_base_url=freemodel_base_url,
         freemodel_model=os.getenv("FREEMODEL_MODEL", "claude-haiku-5.5").strip() or "claude-haiku-5.5",
         groq_model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b",
         mistral_model=os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip() or "mistral-small-latest",
@@ -677,6 +728,41 @@ class SessionVault:
             )
         return False
 
+    @classmethod
+    async def encrypt_session_async(cls, raw_session: bytes, password: str, phone_number: str) -> str:
+        """Run PBKDF2 + AES-GCM encryption off the asyncio event loop."""
+        return await asyncio.to_thread(cls.encrypt_session, raw_session, password, phone_number)
+
+    @classmethod
+    async def decrypt_session_async(cls, encrypted_blob: str, password: str, phone_number: str) -> bytes:
+        """Run PBKDF2 + AES-GCM decryption off the asyncio event loop."""
+        return await asyncio.to_thread(cls.decrypt_session, encrypted_blob, password, phone_number)
+
+    @classmethod
+    async def hash_password_async(cls, password: str) -> str:
+        """Run PBKDF2 password hashing off the asyncio event loop."""
+        return await asyncio.to_thread(cls.hash_password, password)
+
+    @classmethod
+    async def verify_credentials_async(
+        cls,
+        input_phone: str,
+        input_password: str,
+        expected_phone: str,
+        *,
+        expected_password: str = "",
+        expected_password_hash: str = "",
+    ) -> bool:
+        """Verify credentials off the asyncio event loop so PBKDF2 never stalls updates."""
+        return await asyncio.to_thread(
+            cls.verify_credentials,
+            input_phone,
+            input_password,
+            expected_phone,
+            expected_password=expected_password,
+            expected_password_hash=expected_password_hash,
+        )
+
 
 # ==============================================================================
 # 4. Supabase PostgREST Persistence Layer (HTTPS / IPv4-Safe)
@@ -696,6 +782,10 @@ class SupabaseStore:
         }
         self._client: Optional[httpx.AsyncClient] = None
         self._copy_counter_lock = asyncio.Lock()
+
+    @property
+    def counter_lock(self) -> asyncio.Lock:
+        return self._copy_counter_lock
 
     async def start(self) -> None:
         if self._client is None or self._client.is_closed:
@@ -790,7 +880,18 @@ class SupabaseStore:
             json_body=payload,
             extra_headers={"Prefer": "return=representation"},
         )
-        return rows[0] if rows else await self.get_settings()
+        if rows:
+            return rows[0]
+        # Row id=1 may not exist yet on a fresh database; upsert instead of silently dropping updates.
+        upsert_payload = {"id": 1, **payload}
+        created = await self._request(
+            "POST",
+            "/bale_bot_settings",
+            params={"on_conflict": "id"},
+            json_body=upsert_payload,
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+        )
+        return created[0] if isinstance(created, list) and created else await self.get_settings()
 
     async def get_copy_counter(self) -> int:
         settings = await self.get_settings()
@@ -859,17 +960,18 @@ class SupabaseStore:
         channel_id: Optional[int] = None,
         channel_username: str = "",
         channel_title: str = "",
-        notes: str = "",
+        notes: Optional[str] = None,
     ) -> Dict[str, Any]:
-        payload = {
+        payload: Dict[str, Any] = {
             "feature_type": feature_type,
             "channel_ref": channel_ref,
             "channel_id": channel_id,
             "channel_username": channel_username,
             "channel_title": channel_title,
             "is_active": True,
-            "notes": notes,
         }
+        if notes is not None:
+            payload["notes"] = notes
         rows = await self._request(
             "POST",
             "/bale_bot_channels",
@@ -965,6 +1067,25 @@ class SupabaseStore:
         return datetime.fromisoformat(rows[0]["scheduled_for"].replace("Z", "+00:00"))
 
     async def count_pending_queue(self) -> int:
+        await self.start()
+        assert self._client is not None
+        headers = dict(self.headers)
+        headers["Prefer"] = "count=exact"
+        try:
+            resp = await self._client.request(
+                method="HEAD",
+                url="/bale_bot_publish_queue",
+                params={"status": "eq.pending", "select": "id"},
+                headers=headers,
+            )
+            if resp.status_code < 400:
+                content_range = resp.headers.get("Content-Range", "")
+                if "/" in content_range:
+                    total_str = content_range.rsplit("/", 1)[-1].strip()
+                    if total_str.isdigit():
+                        return int(total_str)
+        except Exception as exc:
+            logger.debug("HEAD count=exact fallback triggered for pending queue: %s", exc)
         rows = await self._request("GET", "/bale_bot_publish_queue", params={"status": "eq.pending", "select": "id"})
         return len(rows or [])
 
@@ -1169,7 +1290,7 @@ class AIEngine:
                 if resp.status_code >= 400:
                     raise AIEngineError(f"FreeModel {model} HTTP {resp.status_code}: {resp.text[:300]}")
                 data = resp.json()
-                text = (data["choices"][0]["message"]["content"] or "").strip()
+                text = self._extract_openai_content(data["choices"][0]["message"].get("content"))
                 if not text:
                     raise AIEngineError(f"FreeModel {model} returned empty content")
                 return AIResponse(provider="freemodel", model=model, text=text, grounded_urls=[])
@@ -1217,7 +1338,7 @@ class AIEngine:
         if resp.status_code >= 400:
             raise AIEngineError(f"Groq {model} HTTP {resp.status_code}: {resp.text[:300]}")
         data = resp.json()
-        text = (data["choices"][0]["message"]["content"] or "").strip()
+        text = self._extract_openai_content(data["choices"][0]["message"].get("content"))
         if not text:
             raise AIEngineError("Groq returned empty content")
         return AIResponse(provider="groq", model=model, text=text, grounded_urls=[])
@@ -1283,10 +1404,33 @@ class AIEngine:
         if resp.status_code >= 400:
             raise AIEngineError(f"Mistral HTTP {resp.status_code}: {resp.text[:300]}")
         data = resp.json()
-        text = (data["choices"][0]["message"]["content"] or "").strip()
+        text = self._extract_openai_content(data["choices"][0]["message"].get("content"))
         if not text:
             raise AIEngineError("Mistral returned empty content")
         return AIResponse(provider="mistral", model=self.settings.mistral_model, text=text, grounded_urls=[])
+
+    @staticmethod
+    def _extract_openai_content(content: Any) -> str:
+        """Extract text safely whether OpenAI-compatible content is a string or a list of parts."""
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict) and item.get("text"):
+                    parts.append(str(item["text"]).strip())
+            return "\n".join(parts).strip()
+        return ""
+
+    @staticmethod
+    def _is_non_retryable_ai_error(exc: Exception) -> bool:
+        """Avoid wasting latency retrying deterministic auth, model-not-found, or bad-request failures."""
+        msg = str(exc)
+        if "not configured" in msg.lower():
+            return True
+        return bool(re.search(r"\bHTTP\s+(?:400|401|403|404|422)\b", msg))
 
     async def generate_with_failover(
         self,
@@ -1332,8 +1476,10 @@ class AIEngine:
                     return await caller()
                 except Exception as exc:
                     errors.append(f"{name}#{attempt}: {exc}")
-                    if attempt == 1:
+                    if attempt == 1 and not self._is_non_retryable_ai_error(exc):
                         await asyncio.sleep(1.0)
+                    else:
+                        break
         raise AIEngineError(" | ".join(errors))
 
     @staticmethod
@@ -1623,9 +1769,10 @@ class AIEngine:
             candidates.append(f"@{match}")
 
         deduped: List[str] = []
-        seen = {exclude_username.lstrip("@").lower()} if exclude_username else set()
+        excluded_norm = normalize_channel_tag(exclude_username).lstrip("@").lower() if exclude_username else ""
+        seen = {excluded_norm} if excluded_norm else set()
         for cand in candidates:
-            norm = cand.strip().lstrip("@").lower()
+            norm = normalize_channel_tag(cand).lstrip("@").lower()
             if norm and norm not in seen:
                 seen.add(norm)
                 deduped.append(cand.strip())
@@ -1790,26 +1937,42 @@ class BaleUserbotManager:
         self._web_otp_token: Optional[str] = None
         self._web_otp_chat_id: Optional[int] = None
         self._web_otp_expires_at: Optional[datetime] = None
+        self._web_otp_attempts: int = 0
 
     def issue_web_otp_token(self, chat_id: int) -> str:
         token = secrets.token_urlsafe(32)
         self._web_otp_token = token
         self._web_otp_chat_id = chat_id
         self._web_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+        self._web_otp_attempts = 0
         return token
 
     def verify_web_otp_token(self, token: str) -> bool:
         if not token or not self._web_otp_token or self._pending_auth is None:
+            return False
+        if self._web_otp_attempts >= MAX_WEB_OTP_ATTEMPTS:
+            self.clear_web_otp_token()
             return False
         if self._web_otp_expires_at is None or datetime.now(timezone.utc) >= self._web_otp_expires_at:
             self.clear_web_otp_token()
             return False
         return hmac.compare_digest(token.strip(), self._web_otp_token)
 
+    def record_web_otp_failed_attempt(self) -> int:
+        """Increment failed web OTP/2FA attempts and revoke token once limit is reached."""
+        self._web_otp_attempts += 1
+        remaining = MAX_WEB_OTP_ATTEMPTS - self._web_otp_attempts
+        if remaining <= 0:
+            self.clear_web_otp_token()
+            self._pending_auth = None
+            return 0
+        return remaining
+
     def clear_web_otp_token(self) -> None:
         self._web_otp_token = None
         self._web_otp_chat_id = None
         self._web_otp_expires_at = None
+        self._web_otp_attempts = 0
 
     @property
     def has_pending_auth(self) -> bool:
@@ -1888,7 +2051,7 @@ class BaleUserbotManager:
                 return False
 
             try:
-                raw_bytes = SessionVault.decrypt_session(row["encrypted_session"], password, phone)
+                raw_bytes = await SessionVault.decrypt_session_async(row["encrypted_session"], password, phone)
             except SessionDecryptionError as exc:
                 logger.error("Failed to decrypt saved Bale session: %s", exc)
                 await self.store.add_log("ERROR", "userbot", "خطا در رمزگشایی سشن ذخیره‌شده", str(exc))
@@ -1938,7 +2101,7 @@ class BaleUserbotManager:
         raw_bytes = session_path.read_bytes()
         if not raw_bytes:
             return
-        encrypted = SessionVault.encrypt_session(raw_bytes, password, phone)
+        encrypted = await SessionVault.encrypt_session_async(raw_bytes, password, phone)
         me = getattr(self._client, "_me", None)
         uid, display_name = self._extract_client_identity(me)
         await self.store.upsert_session(
@@ -1975,9 +2138,10 @@ class BaleUserbotManager:
 
             row = await self.store.get_session(old_phone)
             raw_bytes: Optional[bytes] = None
-            if row and row.get("encrypted_session") and old_password:
+            had_existing_encrypted = bool(row and row.get("encrypted_session"))
+            if had_existing_encrypted and old_password:
                 try:
-                    raw_bytes = SessionVault.decrypt_session(row["encrypted_session"], old_password, old_phone)
+                    raw_bytes = await SessionVault.decrypt_session_async(row["encrypted_session"], old_password, old_phone)
                 except SessionDecryptionError:
                     raw_bytes = None
             if raw_bytes is None:
@@ -1985,10 +2149,12 @@ class BaleUserbotManager:
                 if local_path.exists():
                     raw_bytes = local_path.read_bytes()
 
+            if raw_bytes is None:
+                return "decrypt_failed" if had_existing_encrypted else "no_session"
             if not raw_bytes:
                 return "no_session"
 
-            reencrypted = SessionVault.encrypt_session(raw_bytes, new_password, new_phone)
+            reencrypted = await SessionVault.encrypt_session_async(raw_bytes, new_password, new_phone)
             me = getattr(self._client, "_me", None)
             uid, display_name = self._extract_client_identity(me)
             await self.store.upsert_session(
@@ -2094,7 +2260,9 @@ class BaleUserbotManager:
             await self.persist_current_session()
             await self._client.start(run_in_background=True, signal_handling=False)
             await asyncio.sleep(1.5)
-            self._connected = True
+            self._connected = self.is_connected
+            if not self._connected:
+                logger.warning("BaleClient authenticated via %s, but WebSocket is not active yet.", auth_method)
         except Exception as exc:
             logger.exception("Could not finalize Bale authentication via %s", auth_method)
             self._pending_auth = None
@@ -2108,6 +2276,7 @@ class BaleUserbotManager:
         # Keep the chat id until the web handler can notify the administrator.
         self._web_otp_token = None
         self._web_otp_expires_at = None
+        self._web_otp_attempts = 0
         await self.store.add_log(
             "INFO", "userbot", f"ورود بله از مسیر {auth_method} با موفقیت انجام و رمزنگاری شد.", self.account_summary
         )
@@ -2145,7 +2314,7 @@ class BaleUserbotManager:
 
                 if any(k in msg_lower for k in ("expired", "timeout", "restart")):
                     self._pending_auth = None
-                    self._web_otp_token = None
+                    self.clear_web_otp_token()
                     return "failed", (
                         f"⏰ کد تایید منقضی شده یا توسط بله باطل شد (`{raw_msg}`).\n"
                         "⚠️ توجه: اگر کد را به‌صورت عدد پیوسته داخل چت بله ارسال کنید، سیستم امنیتی بله آن را فوراً باطل می‌کند.\n"
@@ -2154,22 +2323,22 @@ class BaleUserbotManager:
 
                 if "unoccupied" in msg_lower or "sign_up" in msg_lower:
                     self._pending_auth = None
-                    self._web_otp_token = None
+                    self.clear_web_otp_token()
                     return "failed", "❌ این شماره هنوز در بله ثبت‌نام نشده است."
 
                 if any(k in msg_lower for k in ("limit", "flood", "many", "block", "ban")):
                     self._pending_auth = None
-                    self._web_otp_token = None
+                    self.clear_web_otp_token()
                     return "failed", f"🚫 محدودیت موقت از سمت بله (`{raw_msg}`). لطفاً چند دقیقه صبر کرده و دوباره تلاش کنید."
 
                 self._pending_auth = None
-                self._web_otp_token = None
+                self.clear_web_otp_token()
                 detail = raw_msg if raw_msg else "پاسخ خالی از سرور بله (احتمالاً کد منقضی شده یا درخواستی تکراری بوده است)"
                 return "failed", f"❌ خطای تایید کد از سمت بله: `{detail}`\nلطفاً دوباره دکمه «ورود با کد تایید (OTP)» را بزنید."
 
             if not isinstance(content, (bytes, bytearray)) or not content:
                 self._pending_auth = None
-                self._web_otp_token = None
+                self.clear_web_otp_token()
                 await self.store.add_log("ERROR", "userbot_auth", "پاسخ باینری خالی از ValidateCode")
                 return "failed", "❌ پاسخ خالی از سرور بله دریافت شد. لطفاً دوباره ورود با OTP را آغاز کنید."
 
@@ -2195,12 +2364,12 @@ class BaleUserbotManager:
                 if any(k in msg_lower for k in ("wrong", "invalid", "incorrect")):
                     return "retry", f"❌ رمز دو مرحله‌ای اشتباه است (`{raw_msg}`). لطفاً دوباره تلاش کنید:"
                 self._pending_auth = None
-                self._web_otp_token = None
+                self.clear_web_otp_token()
                 return "failed", f"❌ خطای تایید رمز دو مرحله‌ای از سمت بله: `{raw_msg or 'پاسخ نامشخص'}`"
 
             if not isinstance(content, (bytes, bytearray)) or not content:
                 self._pending_auth = None
-                self._web_otp_token = None
+                self.clear_web_otp_token()
                 return "failed", "❌ پاسخ خالی از سرور بله هنگام بررسی رمز دو مرحله‌ای دریافت شد."
 
             return await self._complete_authentication_locked(bytes(content), auth_method="2FA")
@@ -2231,10 +2400,15 @@ class BaleUserbotManager:
         assert self._client is not None
         if not self.is_connected:
             async with self._client_lock:
+                if self._client is None or not self.is_authenticated:
+                    raise UserbotUnavailableError("سشن یوزربات فعال نیست. لطفاً از بخش مدیریت سشن وارد شوید.")
                 if not self.is_connected:
                     logger.info("Reconnecting Bale Userbot WebSocket...")
                     await self._client.start(run_in_background=True, signal_handling=False)
                     await asyncio.sleep(1.5)
+                    self._connected = self.is_connected
+                    if not self._connected:
+                        raise RuntimeError("اتصال مجدد WebSocket یوزربات بله برقرار نشد.")
         return self._client
 
     async def _run_resilient(self, op_name: str, fn: Callable[[Client], Coroutine[Any, Any, T]]) -> T:
@@ -2431,12 +2605,18 @@ class BaleUserbotManager:
 
         raw_name = doc.name if isinstance(doc.name, str) and doc.name else "media"
         ext_guess = mimetypes.guess_extension(doc.mime_type or "") or ""
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+        safe_name = Path(raw_name).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name).lstrip(".")
+        if not safe_name or safe_name.strip("._") == "":
+            safe_name = "media"
         if ext_guess and "." not in safe_name:
             safe_name += ext_guess
 
-        tmp_dir = Path(tempfile.mkdtemp(prefix="bale_media_"))
-        dst_path = tmp_dir / safe_name
+        tmp_dir = Path(tempfile.mkdtemp(prefix="bale_media_")).resolve()
+        dst_path = (tmp_dir / safe_name).resolve()
+        if dst_path.parent != tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise ValueError("نام فایل رسانه نامعتبر است.")
 
         try:
             async def _download_and_send(client: Client) -> Message:
@@ -2449,7 +2629,7 @@ class BaleUserbotManager:
                 mime = (doc.mime_type or "").lower()
 
                 if (ext and ext.photo) or (mime.startswith("image/") and mime != "image/gif"):
-                    thumb, w, h = self._build_photo_thumb(dst_path)
+                    thumb, w, h = await asyncio.to_thread(self._build_photo_thumb, dst_path)
                     return await self._send_media_with_caption(
                         client,
                         target_channel_id,
@@ -2595,6 +2775,17 @@ class BaleUserbotManager:
                     if not await self._is_safe_external_media_url(current_url):
                         break
                     async with http.stream("GET", current_url, headers={"Accept": "image/*,video/mp4,application/pdf"}) as resp:
+                        # Double-check the actual connected peer IP to defeat DNS rebinding between check and connect.
+                        stream = resp.extensions.get("network_stream")
+                        if stream is not None:
+                            try:
+                                peername = stream.get_extra_info("peername")
+                                if peername and not ipaddress.ip_address(peername[0]).is_global:
+                                    logger.warning("Blocked non-global peer IP %s during external media fetch", peername[0])
+                                    break
+                            except (ValueError, IndexError, AttributeError):
+                                break
+
                         if resp.status_code in (301, 302, 303, 307, 308):
                             location = resp.headers.get("Location")
                             if not location or redirect_count == 3:
@@ -2644,7 +2835,7 @@ class BaleUserbotManager:
             async def _send(client: Client) -> Message:
                 fi = FileInput(dst_path, name=dst_path.name, mime_type=ctype)
                 if ctype.startswith("image/") and ctype != "image/gif":
-                    thumb, w, h = self._build_photo_thumb(dst_path)
+                    thumb, w, h = await asyncio.to_thread(self._build_photo_thumb, dst_path)
                     return await self._send_media_with_caption(
                         client,
                         target_channel_id,
@@ -2727,6 +2918,8 @@ class PipelineOrchestrator:
         self._lock_f3 = asyncio.Lock()
         self._lock_queue = asyncio.Lock()
         self._lock_schedule = asyncio.Lock()
+        self._lock_publish = asyncio.Lock()
+        self._last_f2_publish_at: Optional[float] = None
 
     def is_running(self, feature_num: int) -> bool:
         if feature_num == 1:
@@ -2859,8 +3052,7 @@ class PipelineOrchestrator:
                     await self.store.update_settings(last_run_f1=now_iso, last_status_f1=msg)
                     return msg
 
-                snippets: List[str] = []
-                to_mark: List[tuple[int, int, int, str]] = []
+                snippet_entries: List[tuple[str, tuple[int, int, int, str]]] = []
 
                 for ch in channels:
                     try:
@@ -2883,15 +3075,24 @@ class PipelineOrchestrator:
                                 continue
                             txt = self._extract_message_text(m)
                             if len(txt) >= 15:
-                                snippets.append(f"[{ch.get('channel_title') or ch['channel_ref']}]: {txt[:1000]}")
-                                to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
+                                snippet_entries.append((
+                                    f"[{ch.get('channel_title') or ch['channel_ref']}]: {txt[:1000]}",
+                                    (cid, m.message_id, m.date, compute_content_hash(txt)),
+                                ))
                     except Exception as ch_exc:
                         await self.store.add_log("WARNING", "feature1", f"خطا در خواندن کانال الهام {ch.get('channel_ref', 'شناسه نامشخص')}", str(ch_exc))
 
-                if not snippets:
+                if not snippet_entries:
                     msg = "پست جدیدی در کانال‌های الهام برای تحلیل یافت نشد."
                     await self.store.update_settings(last_run_f1=now_iso, last_status_f1=msg)
                     return msg
+
+                # Evaluate only the newest batch that actually fits in the AI prompt;
+                # remaining unread posts stay unmarked for subsequent cycles.
+                snippet_entries.sort(key=lambda entry: (entry[1][2] or 0, entry[1][1]))
+                batch_entries = snippet_entries[-MAX_SNIPPETS_PER_AI_BATCH:]
+                snippets = [item[0] for item in batch_entries]
+                to_mark = [item[1] for item in batch_entries]
 
                 generated = await self.ai.generate_original_posts_from_inspiration(
                     inspiration_snippets=snippets,
@@ -2910,11 +3111,15 @@ class PipelineOrchestrator:
                     notes=f"تولید از {len(snippets)} پست الهام",
                 )
 
-                if enqueued > 0:
-                    for cid, mid, mdate, chash in to_mark:
-                        await self.store.mark_post_processed("feature1", cid, mid, mdate, chash)
+                # Mark every snippet that was actually evaluated by AI (including when
+                # editorial review legitimately rejected all drafts) to avoid infinite retries.
+                for cid, mid, mdate, chash in to_mark:
+                    await self.store.mark_post_processed("feature1", cid, mid, mdate, chash)
 
-                status = f"موفق: {len(snippets)} پست بررسی شد و {enqueued} پست اورجینال در صف انتشار (هر ۲۰ دقیقه) قرار گرفت."
+                if enqueued > 0:
+                    status = f"موفق: {len(snippets)} پست بررسی شد و {enqueued} پست اورجینال در صف انتشار (هر ۲۰ دقیقه) قرار گرفت."
+                else:
+                    status = f"بررسی انجام شد: {len(snippets)} پست ارزیابی شد اما هیچ پیش‌نویسی امتیاز لازم بازبینی را نگرفت (علامت‌گذاری شدند)."
                 await self.store.update_settings(last_run_f1=now_iso, last_status_f1=status)
                 await self.store.add_log("INFO", "feature1", status)
                 return status
@@ -2950,7 +3155,6 @@ class PipelineOrchestrator:
                 published_count = 0
                 sentence_applied_count = 0
                 inspected_count = 0
-                last_publish_completed_at: Optional[float] = None
                 loop = asyncio.get_running_loop()
 
                 # Process every configured active source channel, in registration order.
@@ -3010,105 +3214,115 @@ class PipelineOrchestrator:
                             continue
 
                         try:
+                            # Read fresh branding settings so mid-run changes in the bot take effect immediately.
+                            cfg_live = await self.store.get_settings()
+                            my_tag = normalize_channel_tag(cfg_live.get("my_channel_tag") or "")
+                            custom_sentence = str(cfg_live.get("custom_sentence") or "").strip()
+                            live_title = str(cfg_live.get("target_channel_title") or "").strip()
+                            live_niche = str(cfg_live.get("detected_niche") or "").strip()
+
                             sanitized = sanitize_and_rebrand_text(
                                 raw_text,
                                 my_channel_tag=my_tag,
                                 extra_source_usernames=source_unames,
                             )
 
-                            # Keep the counter + send operation serialized. The AI sentence
-                            # is generated only when the next global copy number reaches a
-                            # multiple of ten and no manual/previously generated sentence exists.
-                            async with self.store._copy_counter_lock:
+                            # Determine the next global copy number with only the counter read under lock.
+                            async with self.store.counter_lock:
                                 next_counter = await self.store.get_copy_counter() + 1
-                                active_sentence = custom_sentence
-                                if next_counter % 10 == 0 and not active_sentence:
-                                    try:
-                                        active_sentence = await self.ai.generate_custom_sentence(
-                                            channel_title=cfg.get("target_channel_title") or "",
-                                            channel_tag=my_tag,
-                                            detected_niche=cfg.get("detected_niche") or "",
-                                            post_context=sanitized,
-                                        )
-                                        if active_sentence:
-                                            await self.store.update_settings(custom_sentence=active_sentence)
-                                            custom_sentence = active_sentence
-                                            await self.store.add_log(
-                                                "INFO",
-                                                "feature2",
-                                                "جمله اختصاصی توسط هوش مصنوعی ساخته و ذخیره شد.",
-                                                active_sentence,
-                                            )
-                                    except Exception as ai_exc:
-                                        # Do not block copying because an optional AI phrase failed.
-                                        logger.warning("AI custom sentence generation failed: %s", ai_exc)
+
+                            active_sentence = custom_sentence
+                            if next_counter % 10 == 0 and not active_sentence:
+                                try:
+                                    generated_sentence = await self.ai.generate_custom_sentence(
+                                        channel_title=live_title,
+                                        channel_tag=my_tag,
+                                        detected_niche=live_niche,
+                                        post_context=sanitized,
+                                    )
+                                    if generated_sentence:
+                                        active_sentence = generated_sentence
+                                        await self.store.update_settings(custom_sentence=generated_sentence)
                                         await self.store.add_log(
-                                            "WARNING",
+                                            "INFO",
                                             "feature2",
-                                            "ساخت جمله اختصاصی با هوش مصنوعی ناموفق بود؛ کپی بدون جمله ادامه می‌یابد.",
-                                            str(ai_exc),
+                                            "جمله اختصاصی توسط هوش مصنوعی ساخته و ذخیره شد.",
+                                            generated_sentence,
                                         )
-                                        active_sentence = custom_sentence
+                                except Exception as ai_exc:
+                                    # Do not block copying because an optional AI phrase failed.
+                                    logger.warning("AI custom sentence generation failed: %s", ai_exc)
+                                    await self.store.add_log(
+                                        "WARNING",
+                                        "feature2",
+                                        "ساخت جمله اختصاصی با هوش مصنوعی ناموفق بود؛ کپی بدون جمله ادامه می‌یابد.",
+                                        str(ai_exc),
+                                    )
+                                    active_sentence = custom_sentence
 
-                                final_text, applied = apply_one_in_ten_sentence(
-                                    sanitized,
-                                    post_number=next_counter,
-                                    custom_sentence=active_sentence,
-                                )
+                            final_text, applied = apply_one_in_ten_sentence(
+                                sanitized,
+                                post_number=next_counter,
+                                custom_sentence=active_sentence,
+                            )
 
-                                # Enforce at least 10 seconds between successful post sends,
-                                # including across channel boundaries.
-                                if last_publish_completed_at is not None:
-                                    elapsed = loop.time() - last_publish_completed_at
-                                    wait_seconds = COPY_POST_INTERVAL_SECONDS - elapsed
-                                    if wait_seconds > 0:
-                                        logger.info(
-                                            "Feature 2 fixed publish spacing: %.1fs",
-                                            wait_seconds,
+                            media_caption = ""
+                            if has_media:
+                                # Keep captions that carry the meaning/punchline of a meme or media post,
+                                # while letting AI remove unrelated ads and source-channel promotion.
+                                preserved_caption = ""
+                                if raw_text.strip():
+                                    try:
+                                        preserved_caption = await self.ai.adapt_media_caption(
+                                            source_caption=raw_text,
+                                            channel_title=live_title,
+                                            detected_niche=live_niche,
+                                            channel_tag=my_tag,
                                         )
-                                        await asyncio.sleep(wait_seconds)
+                                    except Exception as caption_exc:
+                                        # Fail safely: do not erase a potentially essential joke/context
+                                        # merely because the AI caption reviewer is unavailable.
+                                        logger.warning("Media caption adaptation failed; preserving sanitized caption: %s", caption_exc)
+                                        preserved_caption = sanitize_and_rebrand_text(
+                                            raw_text, my_channel_tag="", extra_source_usernames=source_unames
+                                        )
+                                brand_parts = []
+                                if preserved_caption:
+                                    brand_parts.append(preserved_caption)
+                                # The custom branding sentence follows the existing 1-in-10 rule.
+                                if applied and active_sentence:
+                                    brand_parts.append(str(active_sentence).strip())
+                                if my_tag and not contains_channel_tag(" ".join(brand_parts), my_tag):
+                                    brand_parts.append(my_tag)
+                                media_caption = "\n\n".join(part for part in brand_parts if part)
 
+                            # Enforce at least 10 seconds between successful post sends,
+                            # including across channel boundaries and back-to-back manual runs.
+                            if self._last_f2_publish_at is not None:
+                                elapsed = loop.time() - self._last_f2_publish_at
+                                wait_seconds = COPY_POST_INTERVAL_SECONDS - elapsed
+                                if wait_seconds > 0:
+                                    logger.info("Feature 2 fixed publish spacing: %.1fs", wait_seconds)
+                                    await asyncio.sleep(wait_seconds)
+
+                            # Serialize the actual send against publish-queue items so posts never interleave.
+                            async with self._lock_publish:
                                 if has_media:
-                                    # Keep captions that carry the meaning/punchline of a meme or media post,
-                                    # while letting AI remove unrelated ads and source-channel promotion.
-                                    preserved_caption = ""
-                                    if raw_text.strip():
-                                        try:
-                                            preserved_caption = await self.ai.adapt_media_caption(
-                                                source_caption=raw_text,
-                                                channel_title=cfg.get("target_channel_title") or "",
-                                                detected_niche=cfg.get("detected_niche") or "",
-                                                channel_tag=my_tag,
-                                            )
-                                        except Exception as caption_exc:
-                                            # Fail safely: do not erase a potentially essential joke/context
-                                            # merely because the AI caption reviewer is unavailable.
-                                            logger.warning("Media caption adaptation failed; preserving sanitized caption: %s", caption_exc)
-                                            preserved_caption = sanitize_and_rebrand_text(
-                                                raw_text, my_channel_tag="", extra_source_usernames=source_unames
-                                            )
-                                    brand_parts = []
-                                    if preserved_caption:
-                                        brand_parts.append(preserved_caption)
-                                    # The custom branding sentence follows the existing 1-in-10 rule.
-                                    if applied and active_sentence:
-                                        brand_parts.append(str(active_sentence).strip())
-                                    if my_tag and my_tag not in " ".join(brand_parts):
-                                        brand_parts.append(my_tag)
-                                    media_caption = "\n\n".join(part for part in brand_parts if part)
                                     await self.userbot.repost_media_message(m, target_id, media_caption)
                                 else:
                                     await self.userbot.send_text_post(target_id, final_text)
+                                self._last_f2_publish_at = loop.time()
 
-                                last_publish_completed_at = loop.time()
+                            async with self.store.counter_lock:
                                 await self.store.update_settings(copy_counter=next_counter)
 
+                            published_text_for_hash = media_caption if has_media else final_text
                             await self.store.mark_post_processed(
                                 "feature2",
                                 cid,
                                 m.message_id,
                                 m.date,
-                                compute_content_hash(final_text),
+                                compute_content_hash(published_text_for_hash),
                             )
                             processed_ids.add(m.message_id)
                             published_count += 1
@@ -3130,25 +3344,22 @@ class PipelineOrchestrator:
                             continue
 
                 discovered_copy_channels = 0
-                if published_count == 0:
-                    # No fresh copyable posts: ask AI for more channels in the same niche.
+                if not channels:
+                    # Auto-discover copy sources only when the configured list is actually empty,
+                    # preventing unbounded channel auto-joining whenever existing sources are quiet.
                     try:
                         niche = str(cfg.get("detected_niche") or cfg.get("target_channel_title") or "عمومی").strip()
                         keywords = [niche]
                         candidates = await self.ai.discover_competitor_candidates_via_web(
                             niche_title=niche,
                             keywords=keywords,
-                            exclude_username=my_tag,
+                            exclude_username=normalize_channel_tag(cfg.get("my_channel_tag") or ""),
                         )
-                        known_refs = {
-                            str(item.get("channel_ref") or "").strip().lower()
-                            for item in channels
-                        }
-                        known_ids = {
-                            int(item["channel_id"]) for item in channels
-                            if item.get("channel_id") is not None
-                        }
-                        for candidate in candidates[:15]:
+                        known_refs: set[str] = set()
+                        known_ids: set[int] = set()
+                        for candidate in candidates[:COPY_DISCOVERY_MAX_CHANNELS * 2]:
+                            if discovered_copy_channels >= COPY_DISCOVERY_MAX_CHANNELS:
+                                break
                             try:
                                 resolved = await self.userbot.resolve_channel(candidate, auto_join=True)
                                 if not resolved.is_channel or int(resolved.channel_id) == int(target_id):
@@ -3260,8 +3471,7 @@ class PipelineOrchestrator:
                         continue
 
                 competitors = await self.store.list_channels("competitor", active_only=True)
-                comp_snippets: List[str] = []
-                to_mark: List[tuple[int, int, int, str]] = []
+                comp_entries: List[tuple[str, tuple[int, int, int, str]]] = []
 
                 for comp in competitors[:6]:
                     try:
@@ -3269,6 +3479,13 @@ class PipelineOrchestrator:
                         if not cid:
                             resolved = await self.userbot.resolve_channel(comp["channel_ref"], auto_join=False)
                             cid = resolved.channel_id
+                            await self.store.add_channel(
+                                "competitor",
+                                comp["channel_ref"],
+                                channel_id=cid,
+                                channel_username=resolved.username,
+                                channel_title=resolved.title,
+                            )
                         cid = int(cid)
                         processed_ids = await self.store.get_processed_message_ids("feature3", cid)
                         msgs = await self.userbot.read_channel_messages(cid, limit=15)
@@ -3277,13 +3494,19 @@ class PipelineOrchestrator:
                                 continue
                             txt = self._extract_message_text(m)
                             if len(txt) >= 15:
-                                comp_snippets.append(f"[{comp.get('channel_title') or comp['channel_ref']}]: {txt[:800]}")
-                                to_mark.append((cid, m.message_id, m.date, compute_content_hash(txt)))
+                                comp_entries.append((
+                                    f"[{comp.get('channel_title') or comp['channel_ref']}]: {txt[:800]}",
+                                    (cid, m.message_id, m.date, compute_content_hash(txt)),
+                                ))
                     except Exception as exc:
                         logger.debug("Skipping unreadable competitor %s: %s", comp.get("channel_ref", "شناسه نامشخص"), exc)
 
                 enqueued = 0
-                if comp_snippets:
+                if comp_entries:
+                    comp_entries.sort(key=lambda entry: (entry[1][2] or 0, entry[1][1]))
+                    batch_entries = comp_entries[-MAX_SNIPPETS_PER_AI_BATCH:]
+                    comp_snippets = [item[0] for item in batch_entries]
+                    to_mark = [item[1] for item in batch_entries]
                     comp_result = await self.ai.generate_competitive_posts(
                         niche_title=niche_title,
                         competitor_posts=comp_snippets,
@@ -3302,9 +3525,8 @@ class PipelineOrchestrator:
                         posts=posts,
                         notes=str(comp_result.get("trend_analysis") or "")[:300],
                     )
-                    if enqueued > 0:
-                        for cid, mid, mdate, chash in to_mark:
-                            await self.store.mark_post_processed("feature3", cid, mid, mdate, chash)
+                    for cid, mid, mdate, chash in to_mark:
+                        await self.store.mark_post_processed("feature3", cid, mid, mdate, chash)
 
                 status = (
                     f"موفق: حوزه «{niche_title}» تشخیص داده شد؛ {verified_new} رقیب جدید تایید و "
@@ -3343,11 +3565,12 @@ class PipelineOrchestrator:
                     attempts = 1
                 try:
                     await self.store.update_queue_item(item_id, status="publishing", attempts=attempts)
-                    await self.userbot.send_external_media_or_text(
-                        target_channel_id=int(item["target_channel_id"]),
-                        text=item["text_content"],
-                        media_url=item.get("media_url"),
-                    )
+                    async with self._lock_publish:
+                        await self.userbot.send_external_media_or_text(
+                            target_channel_id=int(item["target_channel_id"]),
+                            text=item["text_content"],
+                            media_url=item.get("media_url"),
+                        )
                     await self.store.update_queue_item(
                         item_id,
                         status="published",
@@ -3388,6 +3611,7 @@ class AutomationScheduler:
         self._stop_event = asyncio.Event()
         self._cycle_task: Optional[asyncio.Task] = None
         self._next_cycle_at: Optional[datetime] = None
+        self._last_restore_attempt_at: Optional[float] = None
 
     @staticmethod
     def _parse_run_time(value: Optional[str]) -> Optional[datetime]:
@@ -3527,6 +3751,16 @@ class AutomationScheduler:
                     elif not has_enabled_feature:
                         self._next_cycle_at = None
                 else:
+                    if not self.userbot.has_pending_auth:
+                        loop_now = asyncio.get_running_loop().time()
+                        if self._last_restore_attempt_at is None or (loop_now - self._last_restore_attempt_at) >= 60.0:
+                            self._last_restore_attempt_at = loop_now
+                            try:
+                                restored = await self.userbot.restore_from_supabase()
+                                if restored:
+                                    logger.info("Scheduler automatically restored Bale userbot session.")
+                            except Exception as restore_exc:
+                                logger.debug("Periodic userbot restore attempt failed: %s", restore_exc)
                     logger.debug("Automatic feature cycle paused: Bale userbot is not authenticated.")
 
             except asyncio.CancelledError:
@@ -3576,6 +3810,9 @@ class BaleControlBot:
         self._reg_owner_id: Optional[int] = None
         self._reg_admin_id: Optional[int] = None
         self._reg_phone: Optional[str] = None
+        self._lock_discover = asyncio.Lock()
+        self._failed_unlock_attempts: int = 0
+        self._unlock_lockout_until: float = 0.0
 
     async def sync_env_seed(self) -> None:
         cfg = await self.store.get_settings()
@@ -3822,15 +4059,25 @@ class BaleControlBot:
         chat_id: int,
         feature_type: str,
         message_id: Optional[int] = None,
+        page: int = 0,
     ) -> None:
         titles = {
             "inspiration": ("💡 مدیریت کانال‌های الهام (ویژگی ۱)", "ch_insp"),
             "copy_source": ("📋 مدیریت کانال‌های کپی (ویژگی ۲)", "ch_copy"),
             "competitor": ("🕵️ مدیریت کانال‌های رقیب (ویژگی ۳)", "ch_comp"),
         }
+        if feature_type not in titles:
+            await self._render_dashboard(chat_id, message_id)
+            return
         heading, _ = titles[feature_type]
         channels = await self.store.list_channels(feature_type, active_only=True)
         cfg = await self.store.get_settings()
+
+        per_page = 10
+        total_pages = max(1, (len(channels) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        start_idx = page * per_page
+        page_channels = channels[start_idx:start_idx + per_page]
 
         lines = [heading, "━━━━━━━━━━━━━━━━━━━━"]
         if feature_type == "competitor":
@@ -3840,6 +4087,8 @@ class BaleControlBot:
         if not channels:
             lines.append("هیچ کانالی در این فهرست ثبت نشده است.")
         else:
+            if total_pages > 1:
+                lines.append(f"📄 صفحه {page + 1} از {total_pages} (مجموع: {len(channels)} کانال)")
             for idx, ch in enumerate(channels, start=1):
                 title = ch.get("channel_title") or ch["channel_ref"]
                 lines.append(f"{idx}. {title} ({ch['channel_ref']})")
@@ -3849,9 +4098,18 @@ class BaleControlBot:
             rows.append([("🔎 فقط پیدا کردن و افزودن رقیب‌های جدید", "discover:competitors")])
             rows.append([("🚀 اجرای کامل ویژگی ۳", "run:3")])
 
-        for ch in channels[:12]:
+        for ch in page_channels:
             label = ch.get("channel_title") or ch["channel_ref"]
             rows.append([(f"❌ حذف {label[:22]}", f"delch:{feature_type}:{ch['id']}")])
+
+        if total_pages > 1:
+            nav_row: List[tuple[str, str]] = []
+            if page > 0:
+                nav_row.append(("⬅️ صفحه قبل", f"chpage:{feature_type}:{page - 1}"))
+            if page < total_pages - 1:
+                nav_row.append(("➡️ صفحه بعد", f"chpage:{feature_type}:{page + 1}"))
+            if nav_row:
+                rows.append(nav_row)
 
         rows.append([("🔙 بازگشت به داشبورد", "menu:home")])
         await self.edit_or_send(chat_id, message_id, "\n".join(lines), reply_markup=self._kb(rows))
@@ -4049,7 +4307,7 @@ class BaleControlBot:
                 await self._render_registration_step1(chat_id, user_id)
                 return
 
-            pw_hash = SessionVault.hash_password(secret_pw)
+            pw_hash = await SessionVault.hash_password_async(secret_pw)
             sealed_pw = SessionVault.seal_password_for_recovery(secret_pw, self.settings.bale_bot_token)
             await self.store.update_settings(
                 admin_user_id=final_admin_id,
@@ -4086,6 +4344,15 @@ class BaleControlBot:
             return
 
     async def _process_unlock_step(self, chat_id: int, text: str) -> None:
+        now_mono = asyncio.get_running_loop().time()
+        if self._unlock_lockout_until > now_mono:
+            wait_sec = int(self._unlock_lockout_until - now_mono) + 1
+            await self.send_text(
+                chat_id,
+                f"⏳ به‌دلیل تلاش‌های ناموفق متوالی، ورود موقتاً قفل شده است. لطفاً {wait_sec} ثانیه صبر کنید.",
+            )
+            return
+
         if self._input_state != "unlock_password":
             try:
                 norm_phone = str(normalize_phone_number(text))
@@ -4100,7 +4367,7 @@ class BaleControlBot:
         cfg = await self.store.get_settings()
         _, expected_phone, expected_hash, _ = self._effective_credentials(cfg)
         input_phone = self._auth_phone_buffer or ""
-        ok = SessionVault.verify_credentials(
+        ok = await SessionVault.verify_credentials_async(
             input_phone=input_phone,
             input_password=text,
             expected_phone=expected_phone,
@@ -4108,15 +4375,26 @@ class BaleControlBot:
             expected_password_hash=expected_hash,
         )
         if not ok:
+            self._failed_unlock_attempts += 1
             self._input_state = "unlock_phone"
             self._auth_phone_buffer = None
             await self.store.add_log("WARNING", "auth", "تلاش ناموفق برای بازگشایی قفل پنل مدیریت")
+            if self._failed_unlock_attempts >= 5:
+                self._failed_unlock_attempts = 0
+                self._unlock_lockout_until = asyncio.get_running_loop().time() + 60.0
+                await self.send_text(
+                    chat_id,
+                    "🚫 به‌دلیل ۵ تلاش ناموفق متوالی، بازگشایی پنل به‌مدت ۶۰ ثانیه محدود شد.",
+                )
+                return
             await self.send_text(
                 chat_id,
                 "❌ شماره موبایل یا رمز امنیتی نادرست است.\nلطفاً دوباره شماره موبایل را ارسال کنید:",
             )
             return
 
+        self._failed_unlock_attempts = 0
+        self._unlock_lockout_until = 0.0
         self._input_state = None
         self._auth_phone_buffer = None
         await self.store.update_settings(bot_unlocked=True)
@@ -4182,7 +4460,7 @@ class BaleControlBot:
         if state == "reunlock_password":
             cfg = await self.store.get_settings()
             _, expected_phone, expected_hash, _ = self._effective_credentials(cfg)
-            ok = SessionVault.verify_credentials(
+            ok = await SessionVault.verify_credentials_async(
                 self._auth_phone_buffer or "",
                 text,
                 expected_phone,
@@ -4245,10 +4523,36 @@ class BaleControlBot:
                 return
             self._input_state = None
             cur_phone, old_pw = await self.userbot._resolve_credentials()
+            old_session_row = await self.store.get_session(cur_phone) if cur_phone else None
             migrate_res = await self.userbot.update_session_credentials(cur_phone, old_pw, cur_phone, new_pw)
-            pw_hash = SessionVault.hash_password(new_pw)
+            if migrate_res == "decrypt_failed":
+                await self.send_text(
+                    chat_id,
+                    "⚠️ سشن ذخیره‌شده فعلی با رمز قبلی قابل رمزگشایی نبود؛ برای جلوگیری از قفل شدن سشن، رمز تغییر نکرد.\n"
+                    "لطفاً ابتدا از «مدیریت سشن یوزربات» سشن را بررسی یا با خروج و ورود مجدد OTP بازسازی کنید.",
+                )
+                await self._render_auth_settings_menu(chat_id)
+                return
+
+            pw_hash = await SessionVault.hash_password_async(new_pw)
             sealed_pw = SessionVault.seal_password_for_recovery(new_pw, self.settings.bale_bot_token)
-            await self.store.update_settings(secret_password_hash=pw_hash, vault_sealed_password=sealed_pw)
+            try:
+                await self.store.update_settings(secret_password_hash=pw_hash, vault_sealed_password=sealed_pw)
+            except Exception as settings_exc:
+                # Roll back the re-encrypted session so settings and session stay in sync.
+                if migrate_res == "reencrypted" and old_session_row and old_session_row.get("encrypted_session"):
+                    try:
+                        await self.store.upsert_session(
+                            phone_number=cur_phone,
+                            encrypted_session=old_session_row["encrypted_session"],
+                            bale_user_id=old_session_row.get("bale_user_id"),
+                            account_name=old_session_row.get("account_name") or "",
+                            is_active=bool(old_session_row.get("is_active", True)),
+                        )
+                    except Exception:
+                        logger.exception("Failed to roll back session after password settings update error")
+                raise settings_exc
+
             await self.store.add_log("INFO", "auth", "رمز امنیتی پنل و رمزنگاری سشن بروزرسانی شد.")
             note = " سشن ذخیره‌شده نیز با رمز جدید بازرمزنگاری شد." if migrate_res == "reencrypted" else ""
             await self.send_text(chat_id, f"✅ رمز امنیتی اختصاصی با موفقیت تغییر یافت.{note}")
@@ -4364,7 +4668,11 @@ class BaleControlBot:
                 return
             await self.answer_callback(cb_id)
             if data.startswith("reg:use_id:"):
-                chosen_id = int(data.split(":")[2])
+                raw_id = data.split(":", 2)[2] if len(data.split(":")) >= 3 else ""
+                if not raw_id.isdigit() or int(raw_id) <= 0:
+                    await self._render_registration_step1(chat_id, user_id, message_id)
+                    return
+                chosen_id = int(raw_id)
                 self._reg_owner_id = user_id
                 self._reg_admin_id = chosen_id
                 self._input_state = "reg_phone"
@@ -4388,19 +4696,27 @@ class BaleControlBot:
             await self._render_unlock_prompt(chat_id, message_id)
             return
 
-        if data == "menu:home":
+        # Clear any stale text-input state when navigating or invoking button actions.
+        if not data.startswith("ask:") and data not in ("sess:otp", "sess:unlock"):
             self._input_state = None
+            self._auth_phone_buffer = None
+
+        if data == "menu:home":
             await self._render_dashboard(chat_id, message_id)
         elif data == "menu:target":
             await self._render_target_menu(chat_id, message_id)
         elif data == "menu:features":
             await self._render_features_menu(chat_id, message_id)
         elif data == "menu:ch_insp":
-            await self._render_channels_menu(chat_id, "inspiration", message_id)
+            await self._render_channels_menu(chat_id, "inspiration", message_id, page=0)
         elif data == "menu:ch_copy":
-            await self._render_channels_menu(chat_id, "copy_source", message_id)
+            await self._render_channels_menu(chat_id, "copy_source", message_id, page=0)
         elif data == "menu:ch_comp":
-            await self._render_channels_menu(chat_id, "competitor", message_id)
+            await self._render_channels_menu(chat_id, "competitor", message_id, page=0)
+        elif data.startswith("chpage:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3 and parts[2].isdigit():
+                await self._render_channels_menu(chat_id, parts[1], message_id, page=int(parts[2]))
         elif data == "menu:session":
             await self._render_session_menu(chat_id, message_id)
         elif data == "menu:auth_settings":
@@ -4416,48 +4732,59 @@ class BaleControlBot:
             await self._render_target_menu(chat_id, message_id)
 
         elif data == "discover:competitors":
-            await self.send_text(chat_id, "🔎 هوش مصنوعی در حال جست‌وجوی کانال‌های رقیب و اعتبارسنجی آن‌ها در بله است...")
-            try:
-                cfg_now = await self.store.get_settings()
-                target_id = await self.orchestrator._ensure_target_channel_id(cfg_now)
-                target_info = await self.orchestrator.userbot.get_channel_info(target_id)
-                niche = str(cfg_now.get("detected_niche") or target_info.title or "عمومی").strip()
-                if not cfg_now.get("detected_niche") and not cfg_now.get("detected_niche_manual"):
-                    recent = await self.orchestrator.userbot.read_channel_messages(target_id, limit=15)
-                    sample = [self.orchestrator._extract_message_text(m) for m in recent]
-                    inferred = await self.orchestrator.ai.infer_channel_niche(target_info.title, target_info.about, sample)
-                    niche = str(inferred.get("niche_title") or niche).strip()
-                    await self.store.update_settings(detected_niche=niche)
-                candidates = await self.orchestrator.ai.discover_competitor_candidates_via_web(
-                    niche_title=niche, keywords=[niche],
-                    exclude_username=target_info.username or cfg_now.get("my_channel_tag") or "",
-                )
-                existing = await self.store.list_channels("competitor", active_only=True)
-                known_refs = {str(x.get("channel_ref") or "").lower() for x in existing}
-                known_ids = {int(x["channel_id"]) for x in existing if x.get("channel_id") is not None}
-                added = 0
-                for candidate in candidates[:30]:
+            if self._lock_discover.locked():
+                await self.send_text(chat_id, "⏳ جست‌وجوی رقبا هم‌اکنون در حال اجرا است.")
+                return
+            await self.send_text(chat_id, "🔎 جست‌وجوی کانال‌های رقیب در پس‌زمینه آغاز شد. پس از پایان نتیجه گزارش می‌شود.")
+
+            async def _discover_task() -> None:
+                async with self._lock_discover:
                     try:
-                        resolved = await self.orchestrator.userbot.resolve_channel(candidate, auto_join=False)
-                        if not resolved.is_channel or int(resolved.channel_id) == int(target_id):
-                            continue
-                        ref = f"@{resolved.username}" if resolved.username else str(resolved.channel_id)
-                        if ref.lower() in known_refs or int(resolved.channel_id) in known_ids:
-                            continue
-                        await self.store.add_channel(
-                            "competitor", ref, channel_id=resolved.channel_id,
-                            channel_username=resolved.username, channel_title=resolved.title,
-                            notes=f"کشف خودکار بر اساس موضوع: {niche}",
+                        cfg_now = await self.store.get_settings()
+                        target_id = await self.orchestrator._ensure_target_channel_id(cfg_now)
+                        target_info = await self.orchestrator.userbot.get_channel_info(target_id)
+                        niche = str(cfg_now.get("detected_niche") or target_info.title or "عمومی").strip()
+                        if not cfg_now.get("detected_niche") and not cfg_now.get("detected_niche_manual"):
+                            recent = await self.orchestrator.userbot.read_channel_messages(target_id, limit=15)
+                            sample = [self.orchestrator._extract_message_text(m) for m in recent]
+                            inferred = await self.orchestrator.ai.infer_channel_niche(target_info.title, target_info.about, sample)
+                            niche = str(inferred.get("niche_title") or niche).strip()
+                            await self.store.update_settings(detected_niche=niche)
+                        candidates = await self.orchestrator.ai.discover_competitor_candidates_via_web(
+                            niche_title=niche,
+                            keywords=[niche],
+                            exclude_username=target_info.username or cfg_now.get("my_channel_tag") or "",
                         )
-                        known_refs.add(ref.lower()); known_ids.add(int(resolved.channel_id)); added += 1
-                    except Exception as candidate_exc:
-                        logger.debug("Skipping competitor candidate %s: %s", candidate, candidate_exc)
-                await self.store.add_log("INFO", "feature3", f"کشف دستی رقبا: {added} کانال جدید اضافه شد.", niche)
-                await self.send_text(chat_id, f"✅ جست‌وجوی رقبا تمام شد. {added} کانال جدید مرتبط با موضوع «{niche}» به فهرست رقبا اضافه شد.")
-            except Exception as discover_exc:
-                logger.exception("Manual competitor discovery failed")
-                await self.send_text(chat_id, f"❌ جست‌وجوی رقبا ناموفق بود: {discover_exc}")
-            await self._render_channels_menu(chat_id, "competitor", message_id)
+                        existing = await self.store.list_channels("competitor", active_only=True)
+                        known_refs = {str(x.get("channel_ref") or "").lower() for x in existing}
+                        known_ids = {int(x["channel_id"]) for x in existing if x.get("channel_id") is not None}
+                        added = 0
+                        for candidate in candidates[:30]:
+                            try:
+                                resolved = await self.orchestrator.userbot.resolve_channel(candidate, auto_join=False)
+                                if not resolved.is_channel or int(resolved.channel_id) == int(target_id):
+                                    continue
+                                ref = f"@{resolved.username}" if resolved.username else str(resolved.channel_id)
+                                if ref.lower() in known_refs or int(resolved.channel_id) in known_ids:
+                                    continue
+                                await self.store.add_channel(
+                                    "competitor", ref, channel_id=resolved.channel_id,
+                                    channel_username=resolved.username, channel_title=resolved.title,
+                                    notes=f"کشف خودکار بر اساس موضوع: {niche}",
+                                )
+                                known_refs.add(ref.lower())
+                                known_ids.add(int(resolved.channel_id))
+                                added += 1
+                            except Exception as candidate_exc:
+                                logger.debug("Skipping competitor candidate %s: %s", candidate, candidate_exc)
+                        await self.store.add_log("INFO", "feature3", f"کشف دستی رقبا: {added} کانال جدید اضافه شد.", niche)
+                        await self.send_text(chat_id, f"✅ جست‌وجوی رقبا تمام شد. {added} کانال جدید مرتبط با موضوع «{niche}» به فهرست رقبا اضافه شد.")
+                    except Exception as discover_exc:
+                        logger.exception("Manual competitor discovery failed")
+                        await self.send_text(chat_id, f"❌ جست‌وجوی رقبا ناموفق بود: {discover_exc}")
+                    await self._render_channels_menu(chat_id, "competitor", page=0)
+
+            self._spawn(_discover_task())
 
         elif data == "sentence:generate_ai":
             cfg = await self.store.get_settings()
@@ -4483,7 +4810,6 @@ class BaleControlBot:
 
         elif data.startswith("ask:"):
             target = data.split(":", 1)[1]
-            self._input_state = target
             prompts = {
                 "target_channel": "📢 لطفاً یوزرنیم (`@channel`)، لینک (`ble.ir/...`) یا شناسه عددی **کانال هدف** را ارسال کنید:",
                 "my_tag": "🆔 لطفاً **آیدی کانال خودتان** (مثلاً `@mychannel`) را برای جایگزینی در پست‌ها ارسال کنید:",
@@ -4496,22 +4822,38 @@ class BaleControlBot:
                 "edit_bale_phone": "📱 لطفاً **شماره موبایل جدید حساب بله (`BALE_PHONE_NUMBER`)** را ارسال کنید (مثلاً `09123456789`):",
                 "edit_secret_password": "🔑 لطفاً **رمز امنیتی جدید (`SESSION_SECRET_PASSWORD`)** را (حداقل ۶ کاراکتر) ارسال کنید:",
             }
-            await self.send_text(chat_id, prompts.get(target, "لطفاً مقدار جدید را ارسال کنید:"))
+            if target not in prompts:
+                await self._render_dashboard(chat_id, message_id)
+                return
+            self._input_state = target
+            await self.send_text(chat_id, prompts[target])
 
         elif data.startswith("delch:"):
-            _, feature_type, ch_uuid = data.split(":", 2)
+            parts = data.split(":", 2)
+            if len(parts) != 3 or parts[1] not in ("inspiration", "copy_source", "competitor") or not parts[2]:
+                await self._render_dashboard(chat_id, message_id)
+                return
+            _, feature_type, ch_uuid = parts
             await self.store.remove_channel(ch_uuid)
             await self._render_channels_menu(chat_id, feature_type, message_id)
 
         elif data.startswith("toggle:"):
-            num = int(data.split(":")[1])
+            raw_num = data.split(":", 1)[1]
+            if raw_num not in ("1", "2", "3"):
+                await self._render_features_menu(chat_id, message_id)
+                return
+            num = int(raw_num)
             cfg = await self.store.get_settings()
             col = f"feature{num}_enabled"
             await self.store.update_settings(**{col: not bool(cfg.get(col))})
             await self._render_features_menu(chat_id, message_id)
 
         elif data.startswith("run:"):
-            num = int(data.split(":")[1])
+            raw_num = data.split(":", 1)[1]
+            if raw_num not in ("1", "2", "3"):
+                await self._render_features_menu(chat_id, message_id)
+                return
+            num = int(raw_num)
             if self.orchestrator.is_running(num):
                 await self.send_text(chat_id, f"⏳ ویژگی {num} هم‌اکنون در حال اجرا است.")
                 return
@@ -4636,14 +4978,21 @@ class BaleControlBot:
 # ==============================================================================
 @web.middleware
 async def noindex_middleware(request: web.Request, handler):
-    response = await handler(request)
-    response.headers["X-Robots-Tag"] = "noindex, nofollow"
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    def _apply_headers(resp: web.StreamResponse) -> None:
+        resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        _apply_headers(exc)
+        raise
+    _apply_headers(response)
     return response
 
 
@@ -4797,7 +5146,12 @@ class HealthWebServer:
             chat_id = self.userbot.web_otp_chat_id
             self.userbot.clear_web_otp_token()
             if chat_id and self.on_web_auth_success:
-                asyncio.create_task(self.on_web_auth_success(chat_id, msg))
+                notify_task = asyncio.create_task(self.on_web_auth_success(chat_id, msg))
+                notify_task.add_done_callback(
+                    lambda t: logger.exception("Web OTP notification failed", exc_info=t.exception())
+                    if not t.cancelled() and t.exception() is not None
+                    else None
+                )
             return self._render_otp_page(
                 title="✅ ورود با موفقیت انجام شد",
                 body_html="<p>حساب شخصی بله متصل و سشن به‌صورت رمزنگاری‌شده در Supabase ذخیره شد. می‌توانید این صفحه را ببندید و به ربات بله برگردید.</p>",
@@ -4818,9 +5172,18 @@ class HealthWebServer:
             )
 
         if status == "retry":
+            remaining = self.userbot.record_web_otp_failed_attempt()
+            if remaining <= 0:
+                return self._render_otp_page(
+                    title="🚫 لینک ورود باطل شد",
+                    body_html="<p>تعداد تلاش‌های ناموفق به حد مجاز رسید. لطفاً به ربات بله برگردید و درخواست ورود تازه (OTP) ثبت کنید.</p>",
+                    notice=msg,
+                    is_error=True,
+                    show_form=False,
+                )
             return self._render_otp_page(
                 title="🔐 تایید ورود حساب شخصی بله",
-                body_html="<p>لطفاً مقدار صحیح را دوباره وارد کنید:</p>",
+                body_html=f"<p>لطفاً مقدار صحیح را دوباره وارد کنید (تلاش باقی‌مانده: {remaining}):</p>",
                 token=token,
                 step=step,
                 show_form=True,
@@ -4879,7 +5242,6 @@ async def run_service() -> None:
     bot_task: Optional[asyncio.Task] = None
     sched_task: Optional[asyncio.Task] = None
     stop_wait_task: Optional[asyncio.Task] = None
-    web_started = False
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
 
@@ -4901,7 +5263,6 @@ async def run_service() -> None:
             logger.warning("Recovered %d interrupted publish queue item(s)", recovered_queue)
         await ai_engine.start()
         await web_server.start()
-        web_started = True
 
         await control_bot.sync_env_seed()
         try:
