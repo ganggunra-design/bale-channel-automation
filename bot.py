@@ -3136,6 +3136,7 @@ class PipelineOrchestrator:
         self._watch_recent_hashes: Dict[int, List[str]] = {}
         self._watch_fail_counts: Dict[Tuple[int, int], int] = {}
         self._watch_db_constraint_warned: bool = False
+        self._watch_empty_diag_logged: int = 0
         self._watch_sent_total: int = 0
         self._watch_last_sent_at: Optional[str] = None
         self._watch_last_error: str = ""
@@ -3150,26 +3151,60 @@ class PipelineOrchestrator:
             return self._lock_f3.locked()
         return False
 
-    @staticmethod
-    def _extract_message_text(msg: Any) -> str:
-        raw_text = getattr(msg, "text", None)
-        if isinstance(raw_text, str) and raw_text.strip():
-            return raw_text.strip()
-        if isinstance(raw_text, dict):
-            raw_text = raw_text.get("text") or raw_text.get("content") or raw_text.get("1")
-            if isinstance(raw_text, str) and raw_text.strip():
-                return raw_text.strip()
+    @classmethod
+    def _extract_text_value(cls, value: Any, depth: int = 0) -> str:
+        """Safely extract plain text from str, dict, or nested Bale/Pydantic message objects."""
+        if value is None or depth > 4:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (bytes, bytearray, int, float, bool, list, tuple, set)):
+            return ""
+        if isinstance(value, dict):
+            for key in ("text", "content", "message", "caption", "value", "1"):
+                if key in value:
+                    found = cls._extract_text_value(value.get(key), depth + 1)
+                    if found:
+                        return found
+            return ""
+        for attr in ("text", "content", "message", "caption", "value"):
+            nested = getattr(value, attr, None)
+            if nested is not None and nested is not value:
+                found = cls._extract_text_value(nested, depth + 1)
+                if found:
+                    return found
+        extra = getattr(value, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in ("text", "content", "message", "caption", "value", "1"):
+                if key in extra:
+                    found = cls._extract_text_value(extra.get(key), depth + 1)
+                    if found:
+                        return found
+        return ""
 
+    @classmethod
+    def _extract_message_text(cls, msg: Any) -> str:
+        if msg is None:
+            return ""
+        # Check direct text/body fields first (never pull quoted_message/reply text).
+        for attr in ("text", "message", "content", "caption"):
+            found = cls._extract_text_value(getattr(msg, attr, None))
+            if found:
+                return found
+        # Media captions live under document.caption (str, dict, or nested object).
         doc = getattr(msg, "document", None)
-        caption = getattr(doc, "caption", None) if doc is not None else None
-        caption_content = getattr(caption, "content", None) if caption is not None else None
-        if caption_content is None and isinstance(caption, dict):
-            caption_content = caption.get("content") or caption.get("text") or caption.get("1")
-        if isinstance(caption_content, str):
-            return caption_content.strip()
-        if isinstance(caption_content, dict):
-            nested = caption_content.get("text") or caption_content.get("content") or caption_content.get("1")
-            return str(nested or "").strip()
+        if doc is not None:
+            found = cls._extract_text_value(getattr(doc, "caption", None))
+            if found:
+                return found
+        # Some Bale schemas deliver message body inside Pydantic model_extra.
+        extra = getattr(msg, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in ("text", "message", "content", "caption"):
+                if key in extra:
+                    found = cls._extract_text_value(extra.get(key))
+                    if found:
+                        return found
         return ""
 
     async def _ensure_target_channel_id(self, settings_row: Dict[str, Any]) -> int:
@@ -4016,6 +4051,27 @@ class PipelineOrchestrator:
                         if not has_media and not has_real_text:
                             # Empty, service message, unsupported non-document message, or links/IDs only.
                             # NEVER send bare @my_channel_tag!
+                            if not raw_text and self._watch_empty_diag_logged < 5:
+                                self._watch_empty_diag_logged += 1
+                                try:
+                                    field_types = {
+                                        k: type(getattr(m, k, None)).__name__
+                                        for k in ("text", "message", "content", "caption", "document", "ext")
+                                        if getattr(m, k, None) is not None
+                                    }
+                                    extra_obj = getattr(m, "model_extra", None)
+                                    extra_keys = list(extra_obj.keys())[:10] if isinstance(extra_obj, dict) else []
+                                    logger.info(
+                                        "Realtime watch skipped non-media message %s from %s with empty extracted text "
+                                        "(type=%s, fields=%s, extra_keys=%s)",
+                                        m.message_id,
+                                        channel_ref,
+                                        type(m).__name__,
+                                        field_types,
+                                        extra_keys,
+                                    )
+                                except Exception:
+                                    pass
                             self._record_watch_known_id(cid, m.message_id)
                             await self._persist_watch_processed(
                                 cid, m.message_id, m.date, "empty_or_links_only"
