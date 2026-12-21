@@ -3744,22 +3744,120 @@ class PipelineOrchestrator:
         self._last_analytics_save_at: float = 0.0
         self._last_analytics_snap_sig: str = ""
         self._dedup_seeded: bool = False
+        # Calibrated Iran clock offset (bale_server_utc_seconds - local_utc_seconds).
+        self._clock_offset_seconds: float = 0.0
+        self._clock_calibrated_at: Optional[str] = None
+        self._clock_calibration_source: str = "system_utc+03:30"
 
     def set_admin_notifier(self, notifier: Callable[..., Coroutine[Any, Any, bool]]) -> None:
         self._admin_notifier = notifier
 
-    @staticmethod
-    def _tehran_now() -> datetime:
-        return datetime.now(TEHRAN_TZ)
+    def utc_now(self) -> datetime:
+        """Current UTC time adjusted by the Bale-server calibrated clock offset."""
+        return datetime.now(timezone.utc) + timedelta(seconds=self._clock_offset_seconds)
 
-    @classmethod
-    def _tehran_today(cls) -> str:
-        return cls._tehran_now().strftime("%Y-%m-%d")
+    def _tehran_now(self) -> datetime:
+        return self.utc_now().astimezone(TEHRAN_TZ)
+
+    def _tehran_today(self) -> str:
+        return self._tehran_now().strftime("%Y-%m-%d")
+
+    def format_iran_dt(self, value: Optional[Any], *, include_seconds: bool = False) -> str:
+        """Format an ISO string or Unix timestamp (s/ms) in Iran time (UTC+3:30)."""
+        if value is None or value == "":
+            return "—"
+        try:
+            if isinstance(value, (int, float)):
+                ts = float(value)
+                if ts > 10**11:
+                    ts /= 1000.0
+                dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+            else:
+                s = str(value).strip()
+                if s.isdigit():
+                    ts = float(s)
+                    if ts > 10**11:
+                        ts /= 1000.0
+                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+            fmt = "%Y-%m-%d %H:%M:%S ایران" if include_seconds else "%Y-%m-%d %H:%M ایران"
+            return dt.astimezone(TEHRAN_TZ).strftime(fmt)
+        except Exception:
+            return str(value)
+
+    async def calibrate_clock_from_bale_timestamp(
+        self,
+        bale_ts: Any,
+        *,
+        source: str = "bale_post",
+        persist: bool = True,
+        min_skew_to_update: float = 0.0,
+    ) -> Tuple[bool, float]:
+        """
+        Align the bot's internal Iran clock using a real timestamp returned by Bale servers.
+        Ignores corrupted/implausible offsets (> 7 days).
+        """
+        try:
+            ts = float(bale_ts)
+            if ts <= 0:
+                return False, self._clock_offset_seconds
+            if ts > 10**11:
+                ts /= 1000.0
+            if ts < 1_577_836_800 or ts > 4_102_444_800:  # 2020..2100 sanity guard
+                return False, self._clock_offset_seconds
+        except (TypeError, ValueError):
+            return False, self._clock_offset_seconds
+
+        local_ts = datetime.now(timezone.utc).timestamp()
+        new_offset = ts - local_ts
+        if abs(new_offset) > 7 * 86400:
+            logger.warning("Ignored implausible Bale clock offset: %.1fs", new_offset)
+            return False, self._clock_offset_seconds
+        if abs(new_offset) < 2.0:
+            new_offset = 0.0
+
+        if min_skew_to_update > 0 and abs(new_offset - self._clock_offset_seconds) < min_skew_to_update:
+            return False, self._clock_offset_seconds
+
+        self._clock_offset_seconds = round(new_offset, 2)
+        self._clock_calibrated_at = (datetime.now(timezone.utc) + timedelta(seconds=self._clock_offset_seconds)).isoformat()
+        self._clock_calibration_source = source
+        if persist:
+            try:
+                await self.store.set_kv_state("clock_offset", {
+                    "offset_seconds": self._clock_offset_seconds,
+                    "calibrated_at": self._clock_calibrated_at,
+                    "source": source,
+                })
+            except Exception as exc:
+                logger.debug("Could not persist clock offset: %s", exc)
+        return True, self._clock_offset_seconds
+
+    def get_clock_status(self) -> Dict[str, Any]:
+        return {
+            "iran_now_str": self._tehran_now().strftime("%Y-%m-%d %H:%M:%S ایران"),
+            "offset_seconds": self._clock_offset_seconds,
+            "calibrated_at": self._clock_calibrated_at,
+            "source": self._clock_calibration_source,
+        }
 
     async def _hydrate_pro_state(self) -> None:
         if self._pro_hydrated:
             return
         self._pro_hydrated = True
+        try:
+            saved_clk = await self.store.get_kv_state("clock_offset")
+            if saved_clk and isinstance(saved_clk.get("offset_seconds"), (int, float)):
+                off = float(saved_clk["offset_seconds"])
+                if abs(off) <= 7 * 86400:
+                    self._clock_offset_seconds = off
+                    self._clock_calibrated_at = str(saved_clk.get("calibrated_at") or "") or None
+                    self._clock_calibration_source = str(saved_clk.get("source") or "bale_post")
+        except Exception as exc:
+            logger.debug("Clock offset hydration skipped: %s", exc)
         try:
             saved_bv = await self.store.get_kv_state("brand_voice")
             if saved_bv:
@@ -3957,7 +4055,17 @@ class PipelineOrchestrator:
         is_media: bool = False,
     ) -> None:
         await self._hydrate_pro_state()
-        now_utc = datetime.now(timezone.utc)
+        msg_date_raw = getattr(target_msg, "date", None)
+        if msg_date_raw is None and isinstance(target_msg, dict):
+            msg_date_raw = target_msg.get("date")
+        if msg_date_raw:
+            await self.calibrate_clock_from_bale_timestamp(
+                msg_date_raw,
+                source=f"auto_post:{pipeline}",
+                persist=True,
+                min_skew_to_update=15.0,
+            )
+        now_utc = self.utc_now()
         now_tehran = now_utc.astimezone(TEHRAN_TZ)
         target_msg_id = getattr(target_msg, "message_id", None)
         if not target_msg_id and isinstance(target_msg, dict):
@@ -4058,7 +4166,7 @@ class PipelineOrchestrator:
                         await self.store.upsert_post_analytics(rec)
                         updated += 1
                 elif views > 0 or reactions > 0:
-                    now_utc = datetime.now(timezone.utc)
+                    now_utc = self.utc_now()
                     m_date = getattr(m, "date", None)
                     try:
                         if m_date:
@@ -4705,14 +4813,41 @@ class PipelineOrchestrator:
                                         logger.info("Feature 2 fixed publish spacing: %.1fs", wait_seconds)
                                         await asyncio.sleep(wait_seconds)
 
-                                # Serialize the actual send against publish-queue items so posts never interleave.
+                                # Serialize the actual send against publish-queue and realtime_watch so posts
+                                # never interleave AND re-check semantic dedup atomically after the 10s sleep!
                                 sent_f2_msg = None
+                                skipped_atomic_dup: Optional[Tuple[str, float]] = None
+                                dedup_probe_f2 = sanitized
+                                if my_tag:
+                                    dedup_probe_f2 = re.sub(re.escape(my_tag), " ", dedup_probe_f2, flags=re.IGNORECASE).strip()
                                 async with self._lock_publish:
-                                    if has_media:
-                                        sent_f2_msg = await self.userbot.repost_media_message(m, target_id, media_caption)
-                                    else:
-                                        sent_f2_msg = await self.userbot.send_text_post(target_id, final_text)
-                                    self._last_f2_publish_at = loop.time()
+                                    if (
+                                        self._brand_voice.get("semantic_dedup_enabled", True)
+                                        and not (has_media and len(dedup_probe_f2) < 15)
+                                        and dedup_probe_f2
+                                    ):
+                                        skipped_atomic_dup = self._find_semantic_duplicate(dedup_probe_f2)
+                                    if skipped_atomic_dup is None:
+                                        if has_media:
+                                            sent_f2_msg = await self.userbot.repost_media_message(m, target_id, media_caption)
+                                        else:
+                                            sent_f2_msg = await self.userbot.send_text_post(target_id, final_text)
+                                        self._last_f2_publish_at = loop.time()
+                                        self._remember_published_text(media_caption if has_media else final_text, "feature2")
+
+                                if skipped_atomic_dup is not None:
+                                    self._blocked_duplicates_total += 1
+                                    self._bump_daily_counter("blocked_dups")
+                                    await self.store.mark_post_processed(
+                                        "feature2", cid, m.message_id, m.date, compute_content_hash(sanitized or raw_text)
+                                    )
+                                    processed_ids.add(m.message_id)
+                                    await self.store.add_log(
+                                        "INFO",
+                                        "feature2",
+                                        f"پیام {m.message_id} از {channel_ref} هنگام ارسال رد شد: تکرار معنایی با {skipped_atomic_dup[0]} ({int(skipped_atomic_dup[1] * 100)}%)",
+                                    )
+                                    continue
 
                                 async with self.store.counter_lock:
                                     await self.store.update_settings(copy_counter=next_counter)
@@ -5366,12 +5501,22 @@ class PipelineOrchestrator:
 
                         msg_key = (cid, m.message_id)
                         sent_watch_msg = None
+                        skipped_watch_dup: Optional[Tuple[str, float]] = None
                         try:
                             async with self._lock_publish:
-                                if has_media:
-                                    sent_watch_msg = await self.userbot.repost_media_message(m, int(target_id), cleaned_text)
-                                else:
-                                    sent_watch_msg = await self.userbot.send_text_post(int(target_id), cleaned_text)
+                                if (
+                                    has_real_text
+                                    and self._brand_voice.get("semantic_dedup_enabled", True)
+                                    and not (has_media and len(cleaned_body) < 15)
+                                ):
+                                    skipped_watch_dup = self._find_semantic_duplicate(cleaned_body)
+                                if skipped_watch_dup is None:
+                                    if has_media:
+                                        sent_watch_msg = await self.userbot.repost_media_message(m, int(target_id), cleaned_text)
+                                    else:
+                                        sent_watch_msg = await self.userbot.send_text_post(int(target_id), cleaned_text)
+                                    if has_real_text:
+                                        self._remember_published_text(cleaned_body, REALTIME_WATCH_FEATURE)
                         except Exception as post_exc:
                             fails = self._watch_fail_counts.get(msg_key, 0) + 1
                             self._watch_fail_counts[msg_key] = fails
@@ -5399,6 +5544,13 @@ class PipelineOrchestrator:
                                 await self._persist_watch_processed(cid, m.message_id, m.date, "send_failed_max_retries")
                             continue
 
+                        if skipped_watch_dup is not None:
+                            self._blocked_duplicates_total += 1
+                            self._bump_daily_counter("blocked_dups")
+                            self._record_watch_known_id(cid, m.message_id)
+                            await self._persist_watch_processed(cid, m.message_id, m.date, f"dup:{skipped_watch_dup[0]}")
+                            continue
+
                         # Message WAS SENT -> record in memory IMMEDIATELY before any DB call
                         # so a DB error can NEVER cause it to be resent!
                         self._watch_fail_counts.pop(msg_key, None)
@@ -5407,9 +5559,11 @@ class PipelineOrchestrator:
                             self._remember_watch_hash(cid, body_hash)
                         sent_this_tick += 1
                         self._watch_sent_total += 1
-                        self._watch_last_sent_at = datetime.now(timezone.utc).isoformat()
+                        self._watch_last_sent_at = self.utc_now().isoformat()
                         self._watch_last_error = ""
-                        if has_real_text:
+                        # Only track edit sync for single-message posts so edits never overwrite just the last chunk.
+                        max_single_len = 1000 if has_media else 3900
+                        if has_real_text and len(cleaned_text) <= max_single_len:
                             self._track_watch_edit(
                                 cid,
                                 m.message_id,
@@ -5648,13 +5802,12 @@ class AutomationScheduler:
             try:
                 if self.userbot.is_authenticated:
                     self._unauth_since_mono = None
-                    # Do not let queued Feature 1/3 posts interleave with Feature 2's
+                    # Do not let queued Feature 1/3 posts or analytics polls disturb Feature 2's
                     # controlled 10-second copy stream.
                     if not self.orchestrator.is_running(2):
                         await self.orchestrator.process_due_queue_once()
-
-                    # Periodically refresh views/reactions analytics (throttled internally to every 15 min).
-                    await self.orchestrator.refresh_analytics_once(force=False)
+                        # Periodically refresh views/reactions analytics (throttled internally to every 15 min).
+                        await self.orchestrator.refresh_analytics_once(force=False)
                     # Send daily admin summary once per Tehran day at the configured hour.
                     await self.orchestrator.maybe_send_daily_report()
 
@@ -5913,14 +6066,8 @@ class BaleControlBot:
     def _kb(rows: List[List[tuple[str, str]]]) -> Dict[str, Any]:
         return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
 
-    @staticmethod
-    def _fmt_dt(iso_str: Optional[str]) -> str:
-        if not iso_str:
-            return "—"
-        try:
-            return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        except Exception:
-            return str(iso_str)
+    def _fmt_dt(self, iso_str: Optional[str]) -> str:
+        return self.orchestrator.format_iran_dt(iso_str)
 
     async def _render_dashboard(self, chat_id: int, message_id: Optional[int] = None) -> None:
         cfg = await self.store.get_settings()
@@ -5950,9 +6097,11 @@ class BaleControlBot:
         copy_counter = int(cfg.get("copy_counter") or 0)
         rem_to_10 = 10 - (copy_counter % 10) if copy_counter % 10 != 0 or copy_counter == 0 else 10
 
+        clock_info = self.orchestrator.get_clock_status()
         text = (
             "🎛 داشبورد مدیریت هوشمند کانال بله\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🕒 ساعت ایران: {clock_info['iran_now_str']}\n"
             f"👤 وضعیت یوزربات: {ub_status}\n"
             f"📱 حساب متصل: {self.userbot.account_summary}\n"
             f"📢 کانال هدف: {cfg.get('target_channel_ref') or 'تنظیم نشده'}\n"
@@ -6266,9 +6415,13 @@ class BaleControlBot:
         )
         best_hr = f"{int(summary['best_hour']):02d}:00 تهران" if summary.get("best_hour") is not None else "در حال جمع‌آوری داده"
 
+        clock_info = self.orchestrator.get_clock_status()
+        off_s = float(clock_info["offset_seconds"])
+        offset_note = "هم‌زمان با سرور بله" if abs(off_s) < 2 else f"اصلاح‌شده ({off_s:+.1f} ثانیه)"
         text = (
             f"📊 آمار تعامل و گزارش روزانه ({summary['today']})\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• 🕒 ساعت فعلی ایران: {clock_info['iran_now_str']} ({offset_note})\n"
             f"• ارسال امروز: {tc.get('total_sent', 0)} پست "
             f"(و۱: {tc.get('feature1', 0)} | و۲: {tc.get('feature2', 0)} | و۳: {tc.get('feature3', 0)} | لحظه‌ای: {tc.get(REALTIME_WATCH_FEATURE, 0)})\n"
             f"• تکرار معنایی مسدودشده: امروز {tc.get('blocked_dups', 0)} | کل {summary['blocked_duplicates_total']}\n"
@@ -6282,6 +6435,7 @@ class BaleControlBot:
         )
         kb = self._kb([
             [("🔄 بروزرسانی آمار بازدید و واکنش", "analytics:refresh")],
+            [("🕐 کالیبره ساعت ایران با پیام بله", "clock:calibrate")],
             [("📨 ارسال گزارش کامل روزانه همین الان", "report:send_now")],
             [(f"گزارش خودکار: {rep_txt}", "report:toggle"), (f"ساعت گزارش: {rep_hr:02d}:00", "report:hour")],
             [("🔙 بازگشت به داشبورد", "menu:home")],
@@ -6927,6 +7081,44 @@ class BaleControlBot:
             cur_hr = int(bv.get("daily_report_hour", DEFAULT_DAILY_REPORT_HOUR_TEHRAN))
             nxt_hr = REPORT_HOUR_CHOICES[(REPORT_HOUR_CHOICES.index(cur_hr) + 1) % len(REPORT_HOUR_CHOICES)] if cur_hr in REPORT_HOUR_CHOICES else DEFAULT_DAILY_REPORT_HOUR_TEHRAN
             await self.orchestrator.update_brand_voice(daily_report_hour=nxt_hr)
+            await self._render_analytics_menu(chat_id, message_id)
+        elif data == "clock:calibrate":
+            probe_res = await self._api("sendMessage", {
+                "chat_id": chat_id,
+                "text": "🕐 در حال بررسی ساعت رسمی سرور بله و تنظیم ساعت ایران...",
+            })
+            bale_date = probe_res.get("date") if isinstance(probe_res, dict) else None
+            probe_mid = probe_res.get("message_id") if isinstance(probe_res, dict) else None
+            source_used = "bale_probe_message"
+            # Note: Never fall back to reading an old target-channel post here, because a
+            # historical post's timestamp could shift the bot's clock backward by hours or days.
+            if bale_date:
+                ok, offset_s = await self.orchestrator.calibrate_clock_from_bale_timestamp(
+                    bale_date, source=source_used, persist=True
+                )
+                clock_info = self.orchestrator.get_clock_status()
+                if ok:
+                    done_msg = (
+                        "✅ ساعت ایران با سرور بله کالیبره شد!\n"
+                        f"🕒 ساعت دقیق ایران الان: {clock_info['iran_now_str']}\n"
+                        f"⚖️ اختلاف اصلاح‌شده با ساعت سرور: {offset_s:+.1f} ثانیه\n"
+                        f"📌 منبع اندازه‌گیری: {'پیام آزمایشی خصوصی (بدون شلوغ‌کردن کانال)' if source_used == 'bale_probe_message' else 'آخرین پست کانال هدف'}"
+                    )
+                else:
+                    done_msg = (
+                        "⚠️ تاریخ دریافت‌شده از بله غیرمعمول بود؛ ساعت فعلی بدون تغییر باقی ماند.\n"
+                        f"🕒 ساعت فعلی ایران: {clock_info['iran_now_str']}"
+                    )
+            else:
+                clock_info = self.orchestrator.get_clock_status()
+                done_msg = (
+                    "⚠️ سرور بله تاریخ پیام را برنگرداند؛ از ساعت استاندارد ایران (UTC+3:30) استفاده می‌شود.\n"
+                    f"🕒 ساعت فعلی ایران: {clock_info['iran_now_str']}"
+                )
+            if probe_mid:
+                await self.edit_or_send(chat_id, probe_mid, done_msg)
+            else:
+                await self.send_text(chat_id, done_msg)
             await self._render_analytics_menu(chat_id, message_id)
         elif data in ("menu:logs", "logs:all"):
             await self._render_logs_menu(chat_id, errors_only=False, message_id=message_id)
